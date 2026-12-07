@@ -261,7 +261,7 @@ A: Please contact us and we'll be happy to help.
 
 To purchase a commercial license or for any other questions, please contact us at:
 
-*   **Email:** [famador@apiarytech.io]
+*   **Email:** [sales@apiarytech.io]
 *   **Website:** [apiarytech.io]
 
 ---
