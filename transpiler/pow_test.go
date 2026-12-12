@@ -23,7 +23,8 @@ func TestPowHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := string(src)
+	// A Windows checkout may have CRLF line ends.
+	body := strings.ReplaceAll(string(src), "\r\n", "\n")
 	start := strings.Index(body, "func Pow(")
 	if start < 0 {
 		t.Fatal("object/pow.go has no func Pow")
