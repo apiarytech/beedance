@@ -47,7 +47,7 @@ SOFTWARE.
 
 # The Go programming language: math.Pow, Exp and Log
 
-`object/pow.go` and the transpiler's `powHelper` are Go's portable
+`object/pow.go` is Go's portable
 `math.Pow`, `Exp` and `Log` (src/math/pow.go, exp.go, log.go), changed so
 every product is rounded. Go's `exp.go` and `log.go` are from FreeBSD's
 `e_exp.c` and `e_log.c`:
