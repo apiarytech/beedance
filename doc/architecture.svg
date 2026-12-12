@@ -102,6 +102,9 @@
   <rect x="740" y="422" width="160" height="56" rx="5" class="bh"/>
   <text x="820" y="443" class="t">transpiler</text>
   <text x="820" y="461" class="s">Go source on royaljelly</text>
+  <rect x="920" y="422" width="150" height="56" rx="5" class="bi"/>
+  <text x="995" y="443" class="t">gitrepo</text>
+  <text x="995" y="461" class="s">revisions as git, stdlib only</text>
   <path d="M900,210 H918" class="ln" marker-end="url(#a)"/>
   <path d="M995,238 V260" class="ln" marker-end="url(#a)"/>
   <path d="M820,238 V370 H918" class="ln" marker-end="url(#a)"/>
