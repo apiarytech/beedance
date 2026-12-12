@@ -656,9 +656,9 @@ func EvalInfix(left Object, operator string, right Object) Object {
 		_, _, leftInt := GetIntegerObjectValue(left)
 		_, _, rightInt := GetIntegerObjectValue(right)
 		if leftInt && rightInt {
-			return &LInt{Value: int64(math.Pow(l, r))}
+			return &LInt{Value: int64(Pow(l, r))}
 		}
-		return &LReal{Value: math.Pow(l, r)}
+		return &LReal{Value: Pow(l, r)}
 	}
 	switch {
 	case IsNumeric(left) && IsNumeric(right):

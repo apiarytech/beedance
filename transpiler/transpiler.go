@@ -3815,11 +3815,12 @@ func wREPLACE(s, in iec.WSTRING, l, p iec.LINT) iec.WSTRING {
 }
 `
 
-// transpilePower writes a ** b, EXPT, as math.Pow: of two integers an
-// integer, truncated, of the left operand's type (LINT for a literal), as
-// the VM's OpExponent gives it; otherwise a real.
+// transpilePower writes a ** b as royaljelly's math.Pow, the code of
+// object.Pow: of two integers an integer, truncated, of the left operand's
+// type (LINT for a literal), as the VM's OpExponent gives it; otherwise a
+// real.
 func (t *Transpiler) transpilePower(exp *ast.InfixExpression) error {
-	t.write("%s(gomath.Pow(float64(", t.powerResultType(exp))
+	t.write("%s(%s.Pow(float64(", t.powerResultType(exp), goPackageAlias("math"))
 	if err := t.transpileExpression(exp.Left); err != nil {
 		return err
 	}

@@ -326,7 +326,7 @@ func exptBuiltin(args ...object.Object) object.Object {
 	if !ok2 {
 		return object.NewBuiltinError("argument 2 to `EXPT` must be numeric, got %s", args[1].Type())
 	}
-	result := math.Pow(base, exponent)
+	result := object.Pow(base, exponent)
 	return &object.Real{Value: result}
 }
 
