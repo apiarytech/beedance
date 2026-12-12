@@ -222,13 +222,7 @@ func (t *Transpiler) transpileRoyaljellyCall(name string, fn stdFunction, exp *a
 		t.usesStdValue = true
 		t.write("stdValue(")
 	}
-	if name == "EXPT" {
-		// The same bits as every engine's power (powHelper).
-		t.usesPow = true
-		t.write("iecEXPT(")
-	} else {
-		t.write("%s.%s(", goPackageAlias(fn.pkg), name)
-	}
+	t.write("%s.%s(", goPackageAlias(fn.pkg), name)
 	for i, arg := range exp.Arguments {
 		if i > 0 {
 			t.write(", ")

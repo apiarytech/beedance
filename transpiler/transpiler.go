@@ -188,7 +188,6 @@ type Transpiler struct {
 	usesCheckedConv   bool                                   // The output calls the range-checked conversions (checked_conv.go)
 	usesForStep       bool                                   // The output checks a variable FOR step (iecForStep)
 	usesChar          bool                                   // The output calls the CHAR helpers, written at the end
-	usesPow           bool                                   // The output calls iecPow, written at the end (powHelper)
 	usesAnyArray      bool                                   // The output has an ARRAY[*] parameter, so iecAny is written at the end
 	loopLabels        []string                               // The labels of the loops being written, innermost last ("" for an unlabelled loop)
 	loopSeq           int                                    // The number of loop labels written
@@ -325,9 +324,6 @@ func (t *Transpiler) transpileNode(node ast.Node) error {
 		}
 		if t.usesChar {
 			t.write("%s", charHelpers)
-		}
-		if t.usesPow {
-			t.write("%s", powHelper)
 		}
 		if t.usesAnyArray {
 			t.write("%s", anyArrayHelper)
@@ -3819,12 +3815,12 @@ func wREPLACE(s, in iec.WSTRING, l, p iec.LINT) iec.WSTRING {
 }
 `
 
-// transpilePower writes a ** b as iecPow (powHelper), object.Pow: of two
-// integers an integer, truncated, of the left operand's type (LINT for a
-// literal), as the VM's OpExponent gives it; otherwise a real.
+// transpilePower writes a ** b as royaljelly's math.Pow, the code of
+// object.Pow: of two integers an integer, truncated, of the left operand's
+// type (LINT for a literal), as the VM's OpExponent gives it; otherwise a
+// real.
 func (t *Transpiler) transpilePower(exp *ast.InfixExpression) error {
-	t.usesPow = true
-	t.write("%s(iecPow(float64(", t.powerResultType(exp))
+	t.write("%s(%s.Pow(float64(", t.powerResultType(exp), goPackageAlias("math"))
 	if err := t.transpileExpression(exp.Left); err != nil {
 		return err
 	}
