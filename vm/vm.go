@@ -795,7 +795,7 @@ func (vm *VM) integerOperation(op code.Opcode, leftValue, rightValue int64) erro
 		}
 		result = leftValue % rightValue
 	case code.OpExponent:
-		result = int64(math.Pow(float64(leftValue), float64(rightValue)))
+		result = int64(object.Pow(float64(leftValue), float64(rightValue)))
 	case code.OpAnd:
 		result = leftValue & rightValue
 	case code.OpOr:
@@ -856,7 +856,7 @@ func (vm *VM) realOperation(op code.Opcode, leftValue, rightValue float64) error
 		}
 		result = leftValue / rightValue
 	case code.OpExponent:
-		result = math.Pow(leftValue, rightValue)
+		result = object.Pow(leftValue, rightValue)
 	default:
 		return fmt.Errorf("unknown real operator: %s", opcodeName(op))
 	}

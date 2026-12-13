@@ -92,6 +92,24 @@ END_PROGRAM
 
 func TestPowerLiteralsIssue16(t *testing.T) { runOnEveryEngine(t, powerLiterals) }
 
+// A fractional power gives the same bits on every engine and every
+// processor (object.Pow). Each value below is one where Go's math.Pow on
+// amd64 differs in the last bits.
+const fractionalPowers = `
+PROGRAM TEST_FractionalPowers
+VAR_OUTPUT failures : INT; message : STRING; END_VAR
+VAR a : LREAL := 0.125; b : LREAL := 4.75; c : LREAL := 9.5; d : LREAL := 14.125; e : LREAL := 18.75; r : REAL := 23.5; END_VAR
+IF a ** 0.1 <> 0.81225239635623558 THEN failures := failures + 1; message := '0.125**0.1'; END_IF;
+IF b ** 4.1 <> 594.89976786827697 THEN failures := failures + 1; message := '4.75**4.1'; END_IF;
+IF EXPT(c, 0.1) <> 1.2524845015153081 THEN failures := failures + 1; message := 'EXPT(9.5, 0.1)'; END_IF;
+IF d ** 2.6 <> 977.16968860650422 THEN failures := failures + 1; message := '14.125**2.6'; END_IF;
+IF EXPT(e, 5.1) <> 3106751.2913379897 THEN failures := failures + 1; message := 'EXPT(18.75, 5.1)'; END_IF;
+IF r ** 0.1 <> 1.3712188860154422 THEN failures := failures + 1; message := '23.5**0.1'; END_IF;
+END_PROGRAM
+`
+
+func TestFractionalPowers(t *testing.T) { runOnEveryEngine(t, fractionalPowers) }
+
 // Issue #14: a FOR control variable keeps its type past the end of its
 // range (it wraps, as an assignment does) on every engine, and a negative
 // step on an unsigned control variable compiles in the transpiled Go.
