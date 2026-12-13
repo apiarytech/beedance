@@ -3396,13 +3396,22 @@ func (c *Compiler) addConstant(obj object.Object) int {
 		}
 
 		// Only constants of the same type are shared: object.IsEqual compares
-		// numbers by value, so it would merge LREAL 0.0 into LINT 0.
-		if constant.Type() == obj.Type() && object.IsEqual(constant, obj) {
+		// numbers by value, so it would merge LREAL 0.0 into LINT 0, and
+		// BYTE#0 into WORD#0 (one object type, two widths).
+		if constant.Type() == obj.Type() && sameWidth(constant, obj) && object.IsEqual(constant, obj) {
 			return i
 		}
 	}
 	c.constants = append(c.constants, obj)
 	return len(c.constants) - 1
+}
+
+// sameWidth reports whether two constants of the same type have the same
+// width: bit strings of every width share one object type.
+func sameWidth(a, b object.Object) bool {
+	x, ok1 := a.(*object.BitString)
+	y, ok2 := b.(*object.BitString)
+	return !ok1 || !ok2 || x.Width == y.Width
 }
 
 // equalStrings reports whether two string slices are identical.
