@@ -2,6 +2,15 @@
 
 `beedance` is an interpreter and toolkit for the IEC 61131-3 industrial automation programming languages. It reads and runs all five: Structured Text (ST), Instruction List (IL), Sequential Function Chart (SFC), Ladder Diagram (LD) and Function Block Diagram (FBD). It serves as a powerful foundation for building compilers, analysis tools, and virtual controllers for PLCs.
 
+*   **Three engines** held to the same results: a tree-walking evaluator, a bytecode compiler and VM, and a transpiler to Go source. The VM also builds for microcontrollers with TinyGo ([On microcontrollers](#on-microcontrollers)).
+*   **A debugger** with breakpoints and stepping by statement or scan, in VS Code or any editor that speaks the Debug Adapter Protocol, and in a web page.
+*   **PLCopen TC6 XML** import and export, and LD, FBD and SFC drawn as SVG.
+*   **Tests** (`PROGRAM TEST_...`) run on every engine and compared scan by scan, against a plant model or real I/O.
+
+```sh
+go install github.com/apiarytech/beedance@latest
+```
+
 ## Implemented Features
 
 `beedance` supports a comprehensive set of features from the IEC 61131-3 standard:
@@ -76,6 +85,20 @@ A core principle of `beedance` is a clean, modular architecture with a clear sep
 
 *   **`dap`:** The Debug Adapter Protocol over `vmdebug`, so VS Code and other editors can debug a program (`beedance -dap`).
 
+*   **`lower` and `sfc`:** The passes every engine runs before it compiles, evaluates or transpiles (edges, `EN`/`ENO`, formal calls), and SFC lowered to ST, so the three engines agree.
+
+*   **`analyzer`:** Static analysis without running the program (`beedance -lint`).
+
+*   **`ide`:** The language half of an editor: definitions, references, hover, completion, rename, and diagrams edited by gestures and shown live.
+
+*   **`sil`:** Unit tests (`PROGRAM TEST_...`) on every engine, compared scan by scan; I/O from a plant model, or from real I/O through a rig over the rig protocol.
+
+*   **`wasm`:** The toolchain and the debugger as a WebAssembly module, for a browser or a WASI runtime.
+
+*   **`embedded`:** The VM as firmware for microcontrollers, built with TinyGo; see [On microcontrollers](#on-microcontrollers).
+
+Every package, with what it does, is in [doc/architecture.md](doc/architecture.md).
+
 This modular design allows components like the compiler and VM to operate without any dependency on the evaluator, enabling the creation of lightweight, high-performance tools.
 ### Powerful Macro Engine
 
@@ -106,6 +129,22 @@ Beyond its tree-walking evaluator, `beedance` is designed with a flexible backen
 A primary goal of `beedance` is to adhere as closely as possible to the IEC 61131-3 standard. The flexible parser architecture is key to achieving this.
 
 For example, the parser is designed to be context-aware. This allows it to correctly differentiate between language elements like an Instruction List (IL) operator and a variable with the same name. By understanding the context in which a token appears, the parser avoids the need to reserve operators as keywords, which would be a deviation from the standard and would limit identifier naming for programmers. This commitment ensures that code written for `beedance` is portable and predictable for engineers familiar with the standard.
+
+## On microcontrollers
+
+The compiler and the VM do not import the evaluator, so a program's bytecode runs on a microcontroller with the VM alone, built with TinyGo for the Raspberry Pi Pico (RP2040, RP2350) and the ESP32 family (ESP32, -C3, -S3, -C6). See [doc/embedded.md](doc/embedded.md).
+
+| Package | What it gives a firmware |
+|---|---|
+| `embedded` | `beedance -embedded` writes a Go program that runs a `PROGRAM` on the VM, scan by scan |
+| `embedded/harden` | The PLC the program runs on: survives memory faults (a scrubbed checksum of the image, RETAIN in two copies), takes a new program while it runs into two slots of flash, on trial, and rolls it back on a fault. Two hooks are left to the firmware: `Admit` vets a new program before it is kept, `Halt` can stop the scans to the safe state |
+| `embedded/boot` | The app's side of the Pico bootloader: firmware updates on trial, rolled back unless confirmed |
+| `embedded/device` | Which board it runs on: the chip's model and a serial unique to the board (the flash's unique ID on a Pico, the factory MAC on an ESP32) |
+| `embedded/rig/pico` | A hardware-in-the-loop rig on a Pico: `beedance -test -io serial:...` runs the tests against its pins; `identify` returns its serial, model and firmware version |
+| `embedded/picosim`, `embedded/esp32sim` | The firmware on an emulated Pico (rp2040js) or ESP32 (Espressif's QEMU) in Docker, so CI tests it without a board |
+| `embedded/bench` | The three engines measured on the boards: speed and size |
+
+The rig protocol, and tests against real I/O, are in [doc/hil.md](doc/hil.md).
 
 ## Getting Started
 
