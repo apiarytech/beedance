@@ -257,8 +257,8 @@ func (p *PLC) WriteUpdate(part []byte) error {
 	return nil
 }
 
-// CommitUpdate checks the update as flash holds it, and that it is a
-// program for this firmware, then marks it committed. The program
+// CommitUpdate checks the update as flash holds it, that it is a program
+// for this firmware, and Admit's verdict, then marks it committed. The program
 // switches to it at the end of the scan, on trial for TrialScans scans.
 // An error but ErrUpdateSize, for a commit before the last part, ends the
 // update, and the program runs on.
@@ -281,6 +281,11 @@ func (p *PLC) CommitUpdate() error {
 	im, err := DecodeImage(data[:u.size])
 	if err != nil {
 		return err
+	}
+	if p.Admit != nil {
+		if err := p.Admit(im, data[:u.size]); err != nil {
+			return err
+		}
 	}
 	var seq uint32
 	for _, s := range p.slots() {

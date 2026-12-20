@@ -79,6 +79,15 @@ type PLC struct {
 	// in place of a scan and onScan: write the update's next part in it.
 	OnHold func()
 
+	// Admit, if not nil, vets an update before CommitUpdate keeps it: im
+	// is the program decoded, data its encoding as flash holds it. An
+	// error refuses the update, and the program runs on.
+	Admit func(im Image, data []byte) error
+	// Halt, if not nil, is called before each scan. An error stops the
+	// program: SafeState is called with it and Run returns it, with no
+	// restart and no rollback.
+	Halt func() error
+
 	// LastScan is how long the last scan took to run, onScan aside.
 	LastScan time.Duration
 	// Faults counts the restarts and rollbacks since Run began.
@@ -124,6 +133,12 @@ var (
 // errSwitch ends a run to start a committed update.
 var errSwitch = errors.New("harden: switch program")
 
+// halted carries Halt's error out of a run, so that Run neither restarts
+// nor rolls back.
+type halted struct{ err error }
+
+func (h halted) Error() string { return h.err.Error() }
+
 // Image returns the image the PLC runs: its bytecode is what the VMs run.
 func (p *PLC) Image() Image { return p.image }
 
@@ -152,6 +167,12 @@ func (p *PLC) Run(scans int, onScan func(machine *vm.VM)) error {
 		if err == errSwitch {
 			p.start()
 			continue
+		}
+		if h, ok := err.(halted); ok {
+			if p.SafeState != nil {
+				p.SafeState(h.err)
+			}
+			return h.err
 		}
 		if p.SafeState != nil {
 			p.SafeState(err)
@@ -212,6 +233,11 @@ func (p *PLC) runFrom(n, inRow *int, scans int, onScan func(machine *vm.VM)) err
 	for scans == 0 || *n < scans {
 		if p.next != nil {
 			return errSwitch
+		}
+		if p.Halt != nil {
+			if err := p.Halt(); err != nil {
+				return halted{err}
+			}
 		}
 		if p.holding() {
 			p.OnHold()

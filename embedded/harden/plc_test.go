@@ -414,3 +414,103 @@ func TestUpdateReloadsFromSlot(t *testing.T) {
 		t.Fatalf("err %v, active %d, faults %d, count %d", err, p.Active(), p.Faults, last)
 	}
 }
+
+// With no Admit and no Halt the PLC runs as before: the other tests.
+// Admit refuses an update, and the program runs on; one it lets through is
+// committed. It sees the bytes that were sent.
+func TestUpdateAdmit(t *testing.T) {
+	store := &MemImageStore{Size: 1 << 16}
+	p := newPLC(t, store)
+	update := encode(t, counter("100"))
+	errRefused := errors.New("not this one")
+	var seen []byte
+	allow := false
+	p.Admit = func(im Image, data []byte) error {
+		seen = append([]byte(nil), data...)
+		if im.Checksum() == 0 {
+			t.Error("Admit given no image")
+		}
+		if !allow {
+			return errRefused
+		}
+		return nil
+	}
+	n := 0
+	err := p.Run(8, func(m *vm.VM) {
+		switch n++; n {
+		case 1:
+			p.BeginUpdate(len(update))
+			p.WriteUpdate(update)
+			if err := p.CommitUpdate(); !errors.Is(err, errRefused) {
+				t.Errorf("refused: %v", err)
+			}
+			if err := p.CommitUpdate(); !errors.Is(err, ErrNoUpdate) {
+				t.Errorf("after a refusal: %v", err)
+			}
+		case 3:
+			if p.Active() != -1 || count(p, m) != 3 {
+				t.Errorf("after a refusal: active %d, count %d", p.Active(), count(p, m))
+			}
+			allow = true
+			send(t, p, update, 1000)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(seen) != string(update) {
+		t.Errorf("Admit saw %d bytes, not the %d sent", len(seen), len(update))
+	}
+	if p.Active() == -1 {
+		t.Error("the admitted update does not run")
+	}
+}
+
+// Halt stops the program: the safe state, no restart, Run returns.
+func TestHalt(t *testing.T) {
+	p := newPLC(t, &MemImageStore{Size: 1 << 16})
+	errStop := errors.New("stop")
+	scans := 0
+	p.Halt = func() error {
+		if scans == 5 {
+			return errStop
+		}
+		return nil
+	}
+	var safe []error
+	p.SafeState = func(err error) { safe = append(safe, err) }
+	err := p.Run(0, func(m *vm.VM) { scans++ })
+	if !errors.Is(err, errStop) {
+		t.Fatalf("Run: %v", err)
+	}
+	if scans != 5 || p.Faults != 0 {
+		t.Errorf("scans %d, faults %d", scans, p.Faults)
+	}
+	if len(safe) != 1 || !errors.Is(safe[0], errStop) {
+		t.Errorf("SafeState %v", safe)
+	}
+}
+
+// Halt stops a program on trial without rolling it back.
+func TestHaltOnTrial(t *testing.T) {
+	store := &MemImageStore{Size: 1 << 16}
+	p := newPLC(t, store)
+	p.TrialScans = 100
+	update := encode(t, counter("100"))
+	errStop := errors.New("stop")
+	n := 0
+	p.Halt = func() error {
+		if p.OnTrial() {
+			return errStop
+		}
+		return nil
+	}
+	err := p.Run(0, func(m *vm.VM) {
+		if n++; n == 1 {
+			send(t, p, update, 1000)
+		}
+	})
+	if !errors.Is(err, errStop) || p.Rollbacks != 0 || p.Active() == -1 {
+		t.Fatalf("Run %v, rollbacks %d, active %d", err, p.Rollbacks, p.Active())
+	}
+}
