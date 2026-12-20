@@ -19,6 +19,11 @@
 //	%QX0.0 .. %QX0.7   digital outputs GP2 .. GP9
 //	%IW0 .. %IW2       analog inputs   ADC0 .. ADC2 (GP26 .. GP28), 0 .. 4095
 //
+// identify answers with the board's serial and model (embedded/device) and
+// Version, set when it is built:
+//
+//	tinygo build -target=pico -ldflags="-X main.Version=v1.2.0" ./embedded/rig/pico
+//
 // A test may use only these points: begin refuses any other. The outputs
 // are low (the safe state) at power-up, at begin, at end, and when the host
 // says nothing for HostTimeout within a run, e.g. because it crashed.
@@ -33,7 +38,12 @@ import (
 	"machine"
 	"strings"
 	"time"
+
+	"github.com/apiarytech/beedance/embedded/device"
 )
+
+// Version is the firmware's version, reported by identify.
+var Version = "dev"
 
 // HostTimeout is how long the host may say nothing within a run before the
 // outputs are made safe.
@@ -58,12 +68,20 @@ func init() {
 
 // message is a request or a reply of the rig protocol.
 type message struct {
-	Op      string         `json:"op,omitempty"`
-	Test    string         `json:"test,omitempty"`
-	Points  []point        `json:"points,omitempty"`
-	Outputs map[string]any `json:"outputs,omitempty"`
-	Inputs  map[string]any `json:"inputs,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	Op       string         `json:"op,omitempty"`
+	Test     string         `json:"test,omitempty"`
+	Points   []point        `json:"points,omitempty"`
+	Outputs  map[string]any `json:"outputs,omitempty"`
+	Inputs   map[string]any `json:"inputs,omitempty"`
+	Identity *identity      `json:"identity,omitempty"`
+	Error    string         `json:"error,omitempty"`
+}
+
+// identity is the reply to identify.
+type identity struct {
+	Serial   string `json:"serial,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Firmware string `json:"firmware,omitempty"`
 }
 
 type point struct {
@@ -147,6 +165,8 @@ func (r *rig) handle(line []byte) message {
 		safe()
 		r.running = false
 		return message{}
+	case "identify":
+		return message{Identity: &identity{Serial: device.SerialString(), Model: device.Model(), Firmware: Version}}
 	}
 	if !r.running {
 		if r.timedOut {

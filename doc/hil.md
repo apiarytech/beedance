@@ -107,6 +107,8 @@ serial port, and replies to each request in turn:
 ← {}
 → {"op":"end"}
 ← {}
+→ {"op":"identify"}
+← {"identity":{"serial":"e66038b7135f2b2c","model":"RP2040","firmware":"v1.2.0"}}
 ```
 
 - **`begin`** starts a test's run on one engine and lists its I/O points
@@ -117,6 +119,12 @@ serial port, and replies to each request in turn:
 - **`end`** ends the run, even one that failed. A rig makes the plant safe
   here. If the connection drops within a run, `sil.ServeRig` calls `End`
   too.
+- **`identify`** asks the rig what it runs on: `serial`, the board's
+  unique serial in hexadecimal (none where it has none, as on the
+  emulators), `model` and `firmware`, its version. It may come at any
+  time, in a run or not. `sil.Rig.Identify` sends it; `sil.ServeRig`
+  answers it when its `sil.IO` is a `sil.Identifier`, and refuses it
+  otherwise. The Pico rig answers from `embedded/device`.
 - A reply with `"error": "..."` fails that engine's run of the test, with
   the message.
 

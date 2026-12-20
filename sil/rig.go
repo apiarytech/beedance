@@ -23,8 +23,11 @@ package sil
 //	← {}
 //	→ {"op":"end"}
 //	← {}
+//	→ {"op":"identify"}
+//	← {"identity":{"serial":"e66038b7135f2b2c","model":"RP2040","firmware":"v1.2.0"}}
 //
-// A reply with "error" fails the run. Values are JSON: true and false for
+// identify may come at any time, in a run or not. A reply with "error"
+// fails the run. Values are JSON: true and false for
 // BOOL, numbers for the integer, REAL and bit string types, strings for
 // STRING and for TIME ("T#1.5s"). t_ms is the run's time in milliseconds.
 
@@ -46,14 +49,32 @@ import (
 
 // rigMessage is a request or a reply of the rig protocol.
 type rigMessage struct {
-	Op      string         `json:"op,omitempty"`
-	Test    string         `json:"test,omitempty"`
-	Engine  Engine         `json:"engine,omitempty"`
-	Points  []Point        `json:"points,omitempty"`
-	TimeMS  *float64       `json:"t_ms,omitempty"`
-	Inputs  map[string]any `json:"inputs,omitempty"`
-	Outputs map[string]any `json:"outputs,omitempty"`
-	Error   string         `json:"error,omitempty"`
+	Op       string         `json:"op,omitempty"`
+	Test     string         `json:"test,omitempty"`
+	Engine   Engine         `json:"engine,omitempty"`
+	Points   []Point        `json:"points,omitempty"`
+	TimeMS   *float64       `json:"t_ms,omitempty"`
+	Inputs   map[string]any `json:"inputs,omitempty"`
+	Outputs  map[string]any `json:"outputs,omitempty"`
+	Identity *Identity      `json:"identity,omitempty"`
+	Error    string         `json:"error,omitempty"`
+}
+
+// Identity is what a rig says of itself in reply to identify.
+type Identity struct {
+	// Serial is the board's unique serial in hexadecimal, "" where it has
+	// none.
+	Serial string `json:"serial,omitempty"`
+	// Model is the board's or the chip's model, e.g. "RP2040".
+	Model string `json:"model,omitempty"`
+	// Firmware is the version of the program serving the rig.
+	Firmware string `json:"firmware,omitempty"`
+}
+
+// Identifier is an IO that can say what it runs on. ServeRig answers
+// identify with it.
+type Identifier interface {
+	Identify(ctx context.Context) (Identity, error)
 }
 
 // MaxRigLine bounds one line of the rig protocol.
@@ -138,6 +159,19 @@ func (r *Rig) Write(ctx context.Context, t time.Duration, outputs map[string]obj
 	return err
 }
 
+// Identify asks the rig what it runs on. A rig that does not know the op
+// answers with an error.
+func (r *Rig) Identify(ctx context.Context) (Identity, error) {
+	rep, err := r.call(ctx, rigMessage{Op: "identify"})
+	if err != nil {
+		return Identity{}, err
+	}
+	if rep.Identity == nil {
+		return Identity{}, errors.New("rig identify: no identity in the reply")
+	}
+	return *rep.Identity, nil
+}
+
 // End implements IO.
 func (r *Rig) End(ctx context.Context) error {
 	_, err := r.call(ctx, rigMessage{Op: "end"})
@@ -200,7 +234,7 @@ func (r *Rig) call(ctx context.Context, req rigMessage) (rigMessage, error) {
 //	}
 //
 // If the client goes away within a run, h.End is called, so the rig can
-// make the plant safe.
+// make the plant safe. identify is answered when h is an Identifier.
 func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 	in := bufio.NewReaderSize(conn, 64<<10)
 	types := map[string]string{}
@@ -261,6 +295,16 @@ func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 		case "end":
 			running = false
 			err = h.End(ctx)
+		case "identify":
+			id, ok := h.(Identifier)
+			if !ok {
+				err = errors.New("this rig does not identify itself")
+				break
+			}
+			var who Identity
+			if who, err = id.Identify(ctx); err == nil {
+				rep.Identity = &who
+			}
 		default:
 			err = fmt.Errorf("unknown op %q", req.Op)
 		}

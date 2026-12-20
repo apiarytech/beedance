@@ -126,3 +126,19 @@ func TestRigHostTimeout(t *testing.T) {
 		t.Errorf("output still on: %v", in)
 	}
 }
+
+// identify names the chip and the firmware. rp2040js does not model the
+// flash's unique ID, so the emulated board has no serial.
+func TestRigIdentify(t *testing.T) {
+	rig := dialRig(t)
+	id, err := rig.Identify(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Model != "RP2040" || id.Firmware == "" {
+		t.Errorf("identity %+v", id)
+	}
+	if id.Serial != "" && len(id.Serial) != 16 {
+		t.Errorf("serial %q: want 16 hex digits or none", id.Serial)
+	}
+}
