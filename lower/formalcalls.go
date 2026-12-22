@@ -11,7 +11,6 @@
 package lower
 
 import (
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,8 +37,20 @@ var inputs = map[string][]string{
 }
 
 // numbered matches an input of an extensible function: IN1, IN2, ... (and
-// MUX's IN0, IN1, ... after K).
-var numbered = regexp.MustCompile(`^IN(\d+)$`)
+// MUX's IN0, IN1, ... after K), and gives its digits. A plain match, not a
+// regexp: lower is linked into firmware, where regexp's tables take RAM.
+func numbered(key string) (string, bool) {
+	digits, ok := strings.CutPrefix(key, "IN")
+	if !ok || digits == "" {
+		return "", false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return "", false
+		}
+	}
+	return digits, true
+}
 
 // FormalCalls lets a program call a standard function with its inputs
 // named (IEC 61131-3, the formal call):
@@ -133,11 +144,11 @@ func inOrder(name string, args []ast.Expression) ([]ast.Expression, bool) {
 			if key == "K" && name == "MUX" {
 				continue
 			}
-			m := numbered.FindStringSubmatch(key)
-			if m == nil {
+			digits, ok := numbered(key)
+			if !ok {
 				return nil, false
 			}
-			n, _ := strconv.Atoi(m[1])
+			n, _ := strconv.Atoi(digits)
 			ins = append(ins, input{n, key})
 		}
 		sort.Slice(ins, func(i, j int) bool { return ins[i].n < ins[j].n })
