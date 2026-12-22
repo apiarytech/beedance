@@ -11,6 +11,7 @@
 package sil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -495,5 +496,111 @@ func TestRigIdentify(t *testing.T) {
 	go ServeRig(ctx, s2, &tank{})
 	if _, err := NewRig(c2).Identify(ctx); err == nil || !strings.Contains(err.Error(), "does not identify") {
 		t.Errorf("a rig without Identify: %v", err)
+	}
+}
+
+// controllerIO is a rig that runs a program: Programmable and an
+// InputSetter, as embedded/rig's controller is.
+type controllerIO struct {
+	tank
+	size  int
+	got   []byte
+	kept  [][]byte
+	in    map[string]any
+	began bool
+}
+
+func (c *controllerIO) Identify(context.Context) (Identity, error) {
+	return Identity{Serial: "0001", Model: "esp32", Download: true}, nil
+}
+
+func (c *controllerIO) Status(context.Context) (any, error) {
+	return map[string]any{"slot": len(c.kept) - 1, "scans": 7, "inputs": c.in}, nil
+}
+
+func (c *controllerIO) BeginUpdate(_ context.Context, size int) error {
+	if size < 12 {
+		return errors.New("size")
+	}
+	c.size, c.got, c.began = size, nil, true
+	return nil
+}
+
+func (c *controllerIO) WriteUpdate(_ context.Context, part []byte) error {
+	if !c.began {
+		return errors.New("no update")
+	}
+	c.got = append(c.got, part...)
+	return nil
+}
+
+func (c *controllerIO) CommitUpdate(context.Context) error {
+	if len(c.got) != c.size {
+		return errors.New("size")
+	}
+	c.kept = append(c.kept, c.got)
+	c.began = false
+	return nil
+}
+
+func (c *controllerIO) AbortUpdate(context.Context) error { c.began = false; return nil }
+
+func (c *controllerIO) SetInputs(_ context.Context, in map[string]any) error {
+	if c.in == nil {
+		c.in = map[string]any{}
+	}
+	for k, v := range in {
+		c.in[k] = v
+	}
+	return nil
+}
+
+func TestRigDownload(t *testing.T) {
+	ctx := context.Background()
+	host, dev := net.Pipe()
+	ctl := &controllerIO{}
+	go ServeRig(ctx, dev, ctl)
+	r := NewRig(host)
+	defer host.Close()
+
+	id, err := r.Identify(ctx)
+	if err != nil || !id.Download || id.Model != "esp32" {
+		t.Fatalf("identify %+v, %v", id, err)
+	}
+	image := make([]byte, 1000)
+	for i := range image {
+		image[i] = byte(i)
+	}
+	if err := r.Download(ctx, image, 300); err != nil {
+		t.Fatal(err)
+	}
+	if len(ctl.kept) != 1 || !bytes.Equal(ctl.kept[0], image) {
+		t.Fatalf("kept %d images", len(ctl.kept))
+	}
+	if err := r.Download(ctx, image[:4], 300); err == nil || !strings.Contains(err.Error(), "size") {
+		t.Fatalf("a short image: %v", err)
+	}
+	if err := r.SetInputs(ctx, map[string]any{"%IX0.0": true}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := r.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _ := st.(map[string]any)
+	if fmt.Sprint(m["slot"]) != "0" || m["inputs"].(map[string]any)["%IX0.0"] != true {
+		t.Fatalf("status %v", st)
+	}
+
+	// A plain rig refuses the program ops.
+	host2, dev2 := net.Pipe()
+	go ServeRig(ctx, dev2, &tank{})
+	r2 := NewRig(host2)
+	defer host2.Close()
+	if err := r2.BeginUpdate(ctx, 100); err == nil || !strings.Contains(err.Error(), "runs no program") {
+		t.Fatalf("plain rig update: %v", err)
+	}
+	if err := r2.SetInputs(ctx, nil); err == nil || !strings.Contains(err.Error(), "nothing to set") {
+		t.Fatalf("plain rig set: %v", err)
 	}
 }

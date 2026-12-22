@@ -34,6 +34,7 @@ package sil
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +58,12 @@ type rigMessage struct {
 	Inputs   map[string]any `json:"inputs,omitempty"`
 	Outputs  map[string]any `json:"outputs,omitempty"`
 	Identity *Identity      `json:"identity,omitempty"`
-	Error    string         `json:"error,omitempty"`
+	// The update ops: update.begin's size, update.write's part (base64),
+	// and status's reply.
+	Size   int    `json:"size,omitempty"`
+	Data   string `json:"data,omitempty"`
+	Status any    `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // Identity is what a rig says of itself in reply to identify.
@@ -69,6 +75,28 @@ type Identity struct {
 	Model string `json:"model,omitempty"`
 	// Firmware is the version of the program serving the rig.
 	Firmware string `json:"firmware,omitempty"`
+	// Download is true when the rig is a controller that takes a program
+	// while it runs: the update ops (Programmable).
+	Download bool `json:"download,omitempty"`
+}
+
+// Programmable is an IO that runs a program and takes a new one: a
+// controller (embedded/rig). ServeRig answers status and the update ops
+// with it. The sequence is harden.PLC's: BeginUpdate with the image's
+// size, WriteUpdate for each part, CommitUpdate; or AbortUpdate.
+type Programmable interface {
+	// Status reports the program it runs; the reply is sent as it is.
+	Status(ctx context.Context) (any, error)
+	BeginUpdate(ctx context.Context, size int) error
+	WriteUpdate(ctx context.Context, part []byte) error
+	CommitUpdate(ctx context.Context) error
+	AbortUpdate(ctx context.Context) error
+}
+
+// InputSetter is an IO whose inputs the host sets (a board in software).
+// ServeRig answers set with it.
+type InputSetter interface {
+	SetInputs(ctx context.Context, inputs map[string]any) error
 }
 
 // Identifier is an IO that can say what it runs on. ServeRig answers
@@ -172,6 +200,70 @@ func (r *Rig) Identify(ctx context.Context) (Identity, error) {
 	return *rep.Identity, nil
 }
 
+// Status asks a controller for the program it runs; the reply is the
+// rig's JSON (a map), see embedded/rig.Status.
+func (r *Rig) Status(ctx context.Context) (any, error) {
+	rep, err := r.call(ctx, rigMessage{Op: "status"})
+	if err != nil {
+		return nil, err
+	}
+	if rep.Status == nil {
+		return nil, errors.New("rig status: no status in the reply")
+	}
+	return rep.Status, nil
+}
+
+// BeginUpdate starts a download of a program image of size bytes.
+func (r *Rig) BeginUpdate(ctx context.Context, size int) error {
+	_, err := r.call(ctx, rigMessage{Op: "update.begin", Size: size})
+	return err
+}
+
+// WriteUpdate sends the next part of the image.
+func (r *Rig) WriteUpdate(ctx context.Context, part []byte) error {
+	_, err := r.call(ctx, rigMessage{Op: "update.write", Data: base64.StdEncoding.EncodeToString(part)})
+	return err
+}
+
+// CommitUpdate asks the controller to keep the image: it switches to it
+// at the end of the scan, on trial.
+func (r *Rig) CommitUpdate(ctx context.Context) error {
+	_, err := r.call(ctx, rigMessage{Op: "update.commit"})
+	return err
+}
+
+// AbortUpdate drops a download.
+func (r *Rig) AbortUpdate(ctx context.Context) error {
+	_, err := r.call(ctx, rigMessage{Op: "update.abort"})
+	return err
+}
+
+// Download sends image in parts of part bytes (4096 when part is 0) and
+// commits it: the update ops in a row. On an error after update.begin
+// the download is aborted.
+func (r *Rig) Download(ctx context.Context, image []byte, part int) error {
+	if part <= 0 {
+		part = 4096
+	}
+	if err := r.BeginUpdate(ctx, len(image)); err != nil {
+		return err
+	}
+	for off := 0; off < len(image); off += part {
+		end := min(off+part, len(image))
+		if err := r.WriteUpdate(ctx, image[off:end]); err != nil {
+			r.AbortUpdate(ctx)
+			return err
+		}
+	}
+	return r.CommitUpdate(ctx)
+}
+
+// SetInputs sets inputs on a rig whose board is software.
+func (r *Rig) SetInputs(ctx context.Context, inputs map[string]any) error {
+	_, err := r.call(ctx, rigMessage{Op: "set", Inputs: inputs})
+	return err
+}
+
 // End implements IO.
 func (r *Rig) End(ctx context.Context) error {
 	_, err := r.call(ctx, rigMessage{Op: "end"})
@@ -234,7 +326,9 @@ func (r *Rig) call(ctx context.Context, req rigMessage) (rigMessage, error) {
 //	}
 //
 // If the client goes away within a run, h.End is called, so the rig can
-// make the plant safe. identify is answered when h is an Identifier.
+// make the plant safe. identify is answered when h is an Identifier,
+// status and the update ops when it is a Programmable, set when it is an
+// InputSetter.
 func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 	in := bufio.NewReaderSize(conn, 64<<10)
 	types := map[string]string{}
@@ -305,6 +399,34 @@ func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 			if who, err = id.Identify(ctx); err == nil {
 				rep.Identity = &who
 			}
+		case "status", "update.begin", "update.write", "update.commit", "update.abort":
+			p, ok := h.(Programmable)
+			if !ok {
+				err = errors.New("this rig runs no program")
+				break
+			}
+			switch req.Op {
+			case "status":
+				rep.Status, err = p.Status(ctx)
+			case "update.begin":
+				err = p.BeginUpdate(ctx, req.Size)
+			case "update.write":
+				var part []byte
+				if part, err = base64.StdEncoding.DecodeString(req.Data); err == nil {
+					err = p.WriteUpdate(ctx, part)
+				}
+			case "update.commit":
+				err = p.CommitUpdate(ctx)
+			case "update.abort":
+				err = p.AbortUpdate(ctx)
+			}
+		case "set":
+			s, ok := h.(InputSetter)
+			if !ok {
+				err = errors.New("this rig's inputs are its pins: nothing to set")
+				break
+			}
+			err = s.SetInputs(ctx, req.Inputs)
 		default:
 			err = fmt.Errorf("unknown op %q", req.Op)
 		}

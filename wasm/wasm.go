@@ -157,6 +157,8 @@ func (h *Host) Do(req Request) (any, error) {
 		return exportXML(req)
 	case "importxml":
 		return importXML(req)
+	case "image":
+		return imageOp(req)
 	case "load":
 		return h.load(req)
 	case "scan", "set", "read", "unload":
@@ -170,7 +172,7 @@ func (h *Host) Do(req Request) (any, error) {
 // ops are the ops this build answers: these, and the full build's
 // (full.go; a build with -tags lite leaves them out).
 var ops = append([]string{"version", "check", "exportXML", "importXML", "lint", "hover", "complete",
-	"definition", "references", "rename", "outline", "diagrams", "apply", "load", "scan", "set", "read", "unload"}, buildOps...)
+	"definition", "references", "rename", "outline", "diagrams", "apply", "image", "load", "scan", "set", "read", "unload"}, buildOps...)
 
 type versionReply struct {
 	GoVersion string   `json:"goVersion"`

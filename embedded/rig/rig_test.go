@@ -1,0 +1,342 @@
+/*
+ * Copyright (C) 2026 Franklin D. Amador
+ *
+ * This software is dual-licensed under the terms of the GPL v2.0 and
+ * a commercial license. You may choose to use this software under either
+ * license.
+ *
+ * See the LICENSE files in the project root for full license text.
+ */
+
+package rig
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/apiarytech/beedance/compiler"
+	"github.com/apiarytech/beedance/embedded/harden"
+	"github.com/apiarytech/beedance/lexer"
+	"github.com/apiarytech/beedance/object"
+	"github.com/apiarytech/beedance/parser"
+	_ "github.com/apiarytech/beedance/stdlib"
+)
+
+const golden = `PROGRAM Golden
+VAR n : DINT; END_VAR
+n := n + 1;
+END_PROGRAM`
+
+const lamp = `PROGRAM Lamp
+VAR
+    button AT %IX0.0 : BOOL;
+    lamp AT %QX0.1 : BOOL;
+    level AT %IW0 : INT;
+    scans : DINT;
+END_VAR
+lamp := button;
+scans := scans + 1;
+END_PROGRAM`
+
+// bad faults on its sixth scan: a division by zero.
+const bad = `PROGRAM Bad
+VAR n : INT; z : INT; q : INT; END_VAR
+n := n + 1;
+IF n > 5 THEN q := n / z; END_IF;
+END_PROGRAM`
+
+func compile(t *testing.T, src string) harden.Image {
+	t.Helper()
+	object.FinalizeBuiltins()
+	p := parser.New(lexer.New(src))
+	prog := p.ParseProgram()
+	if errs := p.Errors(); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	name := strings.Fields(src)[1]
+	cp, err := compiler.NewCompilerWithBuiltins(object.Builtins).CompileProgramUnit(prog, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return harden.ImageOf(cp)
+}
+
+func encode(t *testing.T, src string) []byte {
+	t.Helper()
+	b, err := harden.EncodeImage(compile(t, src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// newController is a virtual ESP32 running the golden counter, with two
+// slots, its scans a millisecond apart and a short trial.
+func newController(t *testing.T) (*Controller, *Virtual) {
+	t.Helper()
+	board, v := NewVirtual("esp32", "24:6F:28:00:00:01")
+	board.Firmware = "test"
+	plc := &harden.PLC{
+		Golden:         func() harden.Image { return compile(t, golden) },
+		GoldenChecksum: compile(t, golden).Checksum(),
+		Interval:       time.Millisecond,
+		Images:         &harden.MemImageStore{Size: 1 << 16},
+		TrialScans:     20,
+		Restarts:       -1,
+	}
+	c := New(board, plc)
+	c.HostTimeout = 50 * time.Millisecond
+	go func() { c.Stopped(plc.Run(0, c.OnScan)) }()
+	return c, v
+}
+
+// call sends one request and decodes the reply into out.
+func call(t *testing.T, c *Controller, req string, out any) {
+	t.Helper()
+	rep := c.Handle([]byte(req))
+	var e message
+	if json.Unmarshal(rep, &e) == nil && e.Error != "" {
+		t.Fatalf("%s: %s", req, e.Error)
+	}
+	if out != nil {
+		if err := json.Unmarshal(rep, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func fails(t *testing.T, c *Controller, req, want string) {
+	t.Helper()
+	var e message
+	if err := json.Unmarshal(c.Handle([]byte(req)), &e); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.Error, want) {
+		t.Fatalf("%s: error %q, want %q", req, e.Error, want)
+	}
+}
+
+// download sends an image in parts and commits it.
+func download(t *testing.T, c *Controller, image []byte, part int) {
+	t.Helper()
+	call(t, c, fmt.Sprintf(`{"op":"update.begin","size":%d}`, len(image)), nil)
+	for len(image) > 0 {
+		n := min(part, len(image))
+		call(t, c, fmt.Sprintf(`{"op":"update.write","data":%q}`, base64.StdEncoding.EncodeToString(image[:n])), nil)
+		image = image[n:]
+	}
+	call(t, c, `{"op":"update.commit"}`, nil)
+}
+
+// until polls status until f holds, or fails.
+func until(t *testing.T, c *Controller, what string, f func(Status) bool) Status {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var rep message
+		call(t, c, `{"op":"status"}`, &rep)
+		if rep.Status == nil {
+			t.Fatal("no status in the reply")
+		}
+		if f(*rep.Status) {
+			return *rep.Status
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: not within 5 s; status %+v", what, *rep.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDownloadRunsOnThePins(t *testing.T) {
+	c, v := newController(t)
+	var rep message
+	call(t, c, `{"op":"identify"}`, &rep)
+	id := *rep.Identity
+	if id.Serial != "24:6F:28:00:00:01" || id.Model != "esp32" || id.Firmware != "test" || !id.Download {
+		t.Fatalf("identity %+v", id)
+	}
+	s := until(t, c, "the golden program scans", func(s Status) bool { return s.Scans > 5 })
+	if s.Slot != -1 || s.Trial || !s.Running || s.Checksum != compile(t, golden).Checksum() {
+		t.Fatalf("status %+v", s)
+	}
+
+	image := encode(t, lamp)
+	download(t, c, image, 100)
+	s = until(t, c, "the lamp program kept", func(s Status) bool { return s.Slot >= 0 && !s.Trial })
+	if s.Checksum != compile(t, lamp).Checksum() || s.Rollbacks != 0 {
+		t.Fatalf("status %+v", s)
+	}
+	if s.Outputs["%QX0.1"] != false || s.Inputs["%IX0.0"] != false || s.Inputs["%IW0"] != float64(2048) {
+		t.Fatalf("I/O %v %v", s.Inputs, s.Outputs)
+	}
+
+	// The button pressed: the lamp follows, on the pin and in status.
+	call(t, c, `{"op":"set","inputs":{"%IX0.0":true,"%IW0":1000}}`, nil)
+	s = until(t, c, "the lamp lit", func(s Status) bool { return s.Outputs["%QX0.1"] == true })
+	if !v.Output(1) || s.Inputs["%IW0"] != float64(1000) {
+		t.Fatalf("pin %v, status %+v", v.Output(1), s)
+	}
+	fails(t, c, `{"op":"set","inputs":{"%QX0.0":true}}`, "not an input")
+	fails(t, c, `{"op":"update.begin","size":10}`, "size")
+}
+
+func TestFaultOnTrialRollsBack(t *testing.T) {
+	c, _ := newController(t)
+	download(t, c, encode(t, lamp), 4096)
+	until(t, c, "the lamp program kept", func(s Status) bool { return s.Slot >= 0 && !s.Trial })
+
+	download(t, c, encode(t, bad), 4096)
+	s := until(t, c, "the bad program rolled back", func(s Status) bool { return s.Rollbacks == 1 && !s.Trial })
+	if s.Checksum != compile(t, lamp).Checksum() || !strings.Contains(s.RollbackErr, "zero") || !s.Running {
+		t.Fatalf("status %+v", s)
+	}
+	// The program before runs on, and takes the next download.
+	download(t, c, encode(t, lamp), 4096)
+	until(t, c, "kept again", func(s Status) bool { return s.Slot >= 0 && !s.Trial && s.Rollbacks == 1 })
+}
+
+func TestUpdateRefusals(t *testing.T) {
+	c, _ := newController(t)
+	fails(t, c, `{"op":"update.write","data":"AAAA"}`, "no update")
+	fails(t, c, `{"op":"update.commit"}`, "no update")
+	image := encode(t, lamp)
+	call(t, c, fmt.Sprintf(`{"op":"update.begin","size":%d}`, len(image)), nil)
+	s := until(t, c, "updating", func(s Status) bool { return s.Updating })
+	fails(t, c, `{"op":"update.commit"}`, "size")
+	call(t, c, `{"op":"update.abort"}`, nil)
+	s = until(t, c, "aborted", func(s Status) bool { return !s.Updating })
+	if s.Slot != -1 {
+		t.Fatalf("status %+v", s)
+	}
+	fails(t, c, `{"op":"update.write","data":"not base64!"}`, "illegal base64")
+	fails(t, c, `{"op":"nothing"}`, "unknown op")
+	fails(t, c, `not json`, "not a rig protocol request")
+}
+
+func TestRigAlone(t *testing.T) {
+	board, v := NewVirtual("pico", "")
+	c := New(board, nil)
+	c.HostTimeout = 30 * time.Millisecond
+	var idRep message
+	call(t, c, `{"op":"identify"}`, &idRep)
+	id := *idRep.Identity
+	if id.Download || id.Model != "pico" || id.Serial != "" {
+		t.Fatalf("identity %+v", id)
+	}
+	fails(t, c, `{"op":"update.begin","size":100}`, "runs no program")
+	fails(t, c, `{"op":"read"}`, "begin first")
+	fails(t, c, `{"op":"begin","points":[{"address":"%IX0.0","type":"INT"}]}`, "BOOL, not INT")
+	fails(t, c, `{"op":"begin","points":[{"address":"%QX1.0","type":"BOOL"}]}`, "not wired")
+	call(t, c, `{"op":"begin","test":"T","points":[{"address":"%IX0.0","type":"BOOL"},{"address":"%QX0.0","type":"BOOL"},{"address":"%IW1","type":"UINT"}]}`, nil)
+	call(t, c, `{"op":"write","outputs":{"%QX0.0":true}}`, nil)
+	var rep message
+	call(t, c, `{"op":"read"}`, &rep)
+	if rep.Inputs["%IX0.0"] != true || rep.Inputs["%IW1"] != float64(2048) || !v.Output(0) {
+		t.Fatalf("inputs %v", rep.Inputs)
+	}
+	fails(t, c, `{"op":"write","outputs":{"%QX0.0":1}}`, "not a BOOL")
+	var sRep message
+	call(t, c, `{"op":"status"}`, &sRep)
+	if s := sRep.Status; s.Running || s.Slot != -1 {
+		t.Fatalf("status %+v", s)
+	}
+	// The host says nothing: the outputs go safe, and the run is over.
+	time.Sleep(60 * time.Millisecond)
+	c.Tick()
+	if v.Output(0) {
+		t.Fatal("output still on after the host timeout")
+	}
+	fails(t, c, `{"op":"read"}`, "said nothing")
+	call(t, c, `{"op":"begin","test":"T","points":[]}`, nil)
+	call(t, c, `{"op":"end"}`, nil)
+}
+
+// A run of the host's keeps the program from the pins; end gives them back.
+func TestRunHasThePins(t *testing.T) {
+	c, v := newController(t)
+	download(t, c, encode(t, lamp), 4096)
+	until(t, c, "kept", func(s Status) bool { return s.Slot >= 0 && !s.Trial })
+	call(t, c, `{"op":"begin","test":"T","points":[{"address":"%QX0.1","type":"BOOL"}]}`, nil)
+	call(t, c, `{"op":"write","outputs":{"%QX0.1":true}}`, nil)
+	time.Sleep(20 * time.Millisecond)
+	if !v.Output(1) {
+		t.Fatal("the program drove the pin during the host's run")
+	}
+	call(t, c, `{"op":"end"}`, nil)
+	until(t, c, "the program has the pins back", func(s Status) bool { return s.Outputs["%QX0.1"] == false && !v.Output(1) })
+}
+
+func TestServe(t *testing.T) {
+	c, _ := newController(t)
+	host, dev := net.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- c.Serve(context.Background(), dev) }()
+	host.SetDeadline(time.Now().Add(5 * time.Second))
+	send := func(req string) map[string]any {
+		if _, err := host.Write([]byte(req + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1<<16)
+		n, err := host.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(buf[:n], &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if m, _ := send(`{"op":"identify"}`)["identity"].(map[string]any); m["model"] != "esp32" || m["download"] != true {
+		t.Fatalf("identify %v", m)
+	}
+	if m := send(`{"op":"begin","test":"T","points":[{"address":"%QX0.0","type":"BOOL"}]}`); m["error"] != nil {
+		t.Fatalf("begin %v", m)
+	}
+	if m := send(`{"op":"write","outputs":{"%QX0.0":true}}`); m["error"] != nil {
+		t.Fatalf("write %v", m)
+	}
+	host.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// The host went away within its run: the run ended, the outputs safe.
+	fails(t, c, `{"op":"read"}`, "begin first")
+}
+
+// The firmware's own ops come first, and status carries its licence.
+func TestFirmwareOps(t *testing.T) {
+	board, _ := NewVirtual("pico", "")
+	c := New(board, nil)
+	var got string
+	c.Ops = map[string]func([]byte) (any, error){
+		"licence": func(req []byte) (any, error) { got = string(req); return nil, nil },
+		"ticket":  func([]byte) (any, error) { return map[string]any{"days": 3}, nil },
+		"status":  func([]byte) (any, error) { return nil, errors.New("mine") },
+	}
+	c.LicenceStatus = func() any { return map[string]any{"licensed": true} }
+	call(t, c, `{"op":"licence","data":"AA=="}`, nil)
+	if got != `{"op":"licence","data":"AA=="}` {
+		t.Fatalf("licence got %q", got)
+	}
+	var m map[string]any
+	call(t, c, `{"op":"ticket"}`, &m)
+	if m["days"] != float64(3) {
+		t.Fatalf("ticket %v", m)
+	}
+	fails(t, c, `{"op":"status"}`, "mine")
+	delete(c.Ops, "status")
+	var rep message
+	call(t, c, `{"op":"status"}`, &rep)
+	if l, _ := rep.Status.Licence.(map[string]any); l["licensed"] != true {
+		t.Fatalf("status %+v", rep.Status)
+	}
+}
