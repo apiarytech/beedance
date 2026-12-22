@@ -459,3 +459,41 @@ func TestRigTimeout(t *testing.T) {
 		})
 	}
 }
+
+// identifiedTank is a rig that says what it runs on.
+type identifiedTank struct{ tank }
+
+func (*identifiedTank) Identify(context.Context) (Identity, error) {
+	return Identity{Serial: "e66038b7135f2b2c", Model: "RP2040", Firmware: "v1.2.0"}, nil
+}
+
+// identify is answered in a run or out of one, and refused by a rig that
+// cannot say what it runs on.
+func TestRigIdentify(t *testing.T) {
+	ctx := context.Background()
+	want := Identity{Serial: "e66038b7135f2b2c", Model: "RP2040", Firmware: "v1.2.0"}
+
+	c, s := net.Pipe()
+	defer c.Close()
+	go ServeRig(ctx, s, &identifiedTank{})
+	rig := NewRig(c)
+	if got, err := rig.Identify(ctx); err != nil || got != want {
+		t.Fatalf("before a run: %+v, %v", got, err)
+	}
+	if err := rig.Begin(ctx, "TEST_Fill", VM, []Point{{Address: "%IW0", Type: "INT"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rig.Identify(ctx); err != nil || got != want {
+		t.Fatalf("in a run: %+v, %v", got, err)
+	}
+	if err := rig.End(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	go ServeRig(ctx, s2, &tank{})
+	if _, err := NewRig(c2).Identify(ctx); err == nil || !strings.Contains(err.Error(), "does not identify") {
+		t.Errorf("a rig without Identify: %v", err)
+	}
+}
