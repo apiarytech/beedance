@@ -334,6 +334,29 @@ The data area after the golden slot (`boot.DataOff`, 216 KB) is the app's:
 a `harden.Store` for the `RETAIN` variables and a `harden.ImageStore` for
 VM programs go there, at `machine.Flash` offsets from `boot.StatusOff`.
 
+## A controller on the rig protocol
+
+`embedded/rig` serves a board and the PLC on it to a host over the rig
+protocol (`doc/hil.md`): the HIL ops, `identify`, `status`, and a program
+downloaded while it runs (`update.begin`, `update.write`,
+`update.commit`, the `PLC.BeginUpdate` sequence over the wire). The same
+package runs as firmware and on a host:
+
+```go
+board := &rig.Board{Model: "RP2040", Firmware: Version, Serial: device.SerialString,
+    DigitalIn: ins, DigitalOut: outs, AnalogIn: adcs} // pins as functions
+c := rig.New(board, program.PLC)                     // program: GenerateEmbeddedProgram
+go serial(c)                                         // c.Handle(line) per line, c.Tick() while waiting
+program.Run(0, c.OnScan)                             // drives the pins from %Q, reads them into %I
+```
+
+`OnScan` moves the located variables to and from the pins after each
+scan, unless a host's HIL run has them, and runs the download ops
+between scans, so an update never races a scan. `rig.NewVirtual` is a
+board in software (the Pico bench's wiring, each output driving an
+input), the board of the emulated controllers and of the tests.
+`Controller.Ops` takes a firmware's own ops.
+
 ## Not yet
 
 - No loader for a program image but `harden.PLC`: a standalone VM

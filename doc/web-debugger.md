@@ -41,7 +41,10 @@ flowchart LR
   with a host's own settings as additional data), and an editor's: `lint`
   (package analyzer), `hover`, `complete`, `definition`, `references`,
   `rename` (package ide) and `diagrams` (each LD, FBD and SFC body drawn
-  as SVG, with the names its live view reads).
+  as SVG, with the names its live view reads); and `image`, a PROGRAM as
+  a program image for a controller (`harden.EncodeImage`, base64, with
+  its size, checksum and SHA-256), what the page sends a controller with
+  the rig protocol's update ops (`doc/hil.md`).
 - **No files in a browser**: `launch` takes the program's text
   (`source`); `beedance/onlineChange` takes the new text.
 

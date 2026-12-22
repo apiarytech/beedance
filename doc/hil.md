@@ -132,6 +132,51 @@ Values are JSON: `true` and `false` for BOOL; numbers for the integer, REAL
 and bit-string types; strings for STRING and for TIME (`"T#1.5s"`). `t_ms`
 is the run's time in milliseconds since its first scan.
 
+### Controllers
+
+A controller is a rig that runs a program too: a `harden.PLC` on the
+board, with program slots in flash (`doc/embedded.md`, *Changing the
+program while it runs*). It answers four more ops, and `identify` says
+so with `"download": true`:
+
+```
+→ {"op":"status"}
+← {"status":{"slot":0,"checksum":3027465913,"scans":41213,"trial":false,"updating":false,"running":true,"rollbacks":0,"faults":0,"inputs":{"%IX0.0":false},"outputs":{"%QX0.1":false}}}
+→ {"op":"update.begin","size":1532}
+← {}
+→ {"op":"update.write","data":"QkRJMQ..."}
+← {}
+→ {"op":"update.commit"}
+← {}
+→ {"op":"set","inputs":{"%IX0.0":true}}
+← {}
+```
+
+- **`status`** reports the program it runs: `slot` (-1 is the golden
+  program built into the firmware), `checksum` (the image's, what the
+  `image` op of the web module reports for a PROGRAM), `scans`, `trial`
+  while a new program runs on trial, `updating` within a download,
+  `running` (false when the PLC stopped, `stopped` saying why),
+  `rollbacks` and `rollbackErr`, `faults` and `fault`, and the located
+  variables after the last scan, `inputs` and `outputs` by address. A
+  firmware may add `licence`.
+- **`update.begin`**, **`update.write`**, **`update.commit`** are
+  `PLC.BeginUpdate`, `WriteUpdate` and `CommitUpdate` over the wire: the
+  image's size, its parts as base64 in lines under 1 MB, then the
+  commit, which checks the image and switches to it at the end of the
+  scan, on trial. A fault on trial rolls back to the program before.
+  **`update.abort`** drops a download. `sil.Rig.Download` sends the
+  three in a row; `sil.ServeRig` answers them when its `sil.IO` is a
+  `sil.Programmable`.
+- **`set`** sets inputs on a board in software (the emulated controllers;
+  `sil.InputSetter`); hardware refuses it, its inputs are its pins.
+- Within a run (`begin` to `end`) the host has the pins and the program
+  runs without them; `end` gives them back.
+
+`embedded/rig` is the controller in Go: a `Board` of pins the firmware
+wires, `Controller.Handle` for a serial loop, `Controller.Serve` for a
+host, `rig.NewVirtual` for a board in software.
+
 A rig in Go is `sil.ServeRig` around a `sil.IO` that reads and drives the
 pins:
 

@@ -301,10 +301,14 @@ func (s *Scrubber) Step(n int) (done, ok bool) {
 
 // RepairSingletons sets the VM's shared vm.True and vm.False back to true
 // and false, which every BOOL of a program points to, and reports whether
-// either had changed.
+// either had changed. It writes only when one had: several PLCs in one
+// process (emulated controllers) then share the singletons without a
+// race while nothing is wrong.
 func RepairSingletons() bool {
 	bad := !vm.True.Value || vm.False.Value
-	vm.True.Value, vm.False.Value = true, false
+	if bad {
+		vm.True.Value, vm.False.Value = true, false
+	}
 	return bad
 }
 

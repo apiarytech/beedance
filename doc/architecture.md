@@ -77,6 +77,7 @@ flowchart LR
 | `embedded/esp32hw/plc` | `program.st` run as a PLC on the VM, scans 10 ms apart, reporting its outputs on the UART; `plc/gen` compiles it into `plc/program` (`go generate`) |
 | `embedded/esp32hw` | Tests of firmware on a real ESP32 on a serial port, reset through RTS (build tag `esp32hw`, `ESP32_PORT`) |
 | `embedded/esp32sim` | Tests of firmware on an emulated ESP32, ESP32-C3, ESP32-S3 or ESP32-C6 in Docker, Espressif's QEMU (build tag `esp32sim`) |
+| `embedded/rig` | A controller on the rig protocol (`Controller`): a `Board` of pins served as a HIL rig and, with a `harden.PLC` beside it, `identify`, `status` and a program downloaded while it runs (`update.begin`, `update.write`, `update.commit`); the same code as firmware (`Handle` a line at a time) or on a host (`Serve`); `Virtual`, a board in software, for tests and emulated controllers |
 | `embedded/rig/pico` | A hardware-in-the-loop rig on a Raspberry Pi Pico, built with TinyGo: the rig protocol on its serial port, 8 digital inputs, 8 outputs, 3 analog inputs |
 | `embedded/picosim` | Tests of Pico firmware, the rig among it, on an emulated RP2040 in Docker (build tag `picosim`) |
 | `embedded/bench` | A module of its own: the three engines measured on microcontrollers, speed on a board or the emulator, size per engine, a sampling profile (it needs royaljelly for the transpiled engine) |

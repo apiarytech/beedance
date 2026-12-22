@@ -1,0 +1,763 @@
+/*
+ * Copyright (C) 2026 Franklin D. Amador
+ *
+ * This software is dual-licensed under the terms of the GPL v2.0 and
+ * a commercial license. You may choose to use this software under either
+ * license.
+ *
+ * See the LICENSE files in the project root for full license text.
+ */
+
+// Package rig is a controller on the rig protocol (doc/hil.md): a Board
+// of pins served as a hardware-in-the-loop rig, and, with a harden.PLC
+// beside it, a PLC that says who it is (identify), reports the program it
+// runs (status) and takes a new one while it runs (update.begin,
+// update.write, update.commit: PLC.BeginUpdate's sequence over the wire).
+//
+// It is plain Go on the standard library, built the same for firmware
+// (TinyGo) and for a host: a firmware's serial loop feeds Handle a line at
+// a time; a host serves a connection with Serve. The pins are functions
+// the firmware wires (Board); Virtual is a board in software, its outputs
+// wired to its inputs, for tests and for a controller emulated on a
+// computer.
+//
+//	board := rig.NewVirtual("esp32", "0001")
+//	c := rig.New(board, program.PLC) // program: embedded.GenerateEmbeddedProgram
+//	go c.Serve(ctx, conn)
+//	program.Run(0, c.OnScan)
+package rig
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apiarytech/beedance/embedded/harden"
+	"github.com/apiarytech/beedance/object"
+	"github.com/apiarytech/beedance/vm"
+)
+
+// DefaultHostTimeout is how long the host may say nothing within a run
+// before the outputs are made safe.
+const DefaultHostTimeout = 2 * time.Second
+
+// MaxLine bounds one line of the protocol: an update's part, encoded,
+// and its JSON around it.
+const MaxLine = 1 << 20
+
+// Board is a controller's I/O, by address in upper case (%IX0.0, %QX0.0,
+// %IW0), as the firmware wires it. A function that is nil or absent is a
+// point the board does not have.
+type Board struct {
+	// Model names the board (pico, esp32); Firmware its firmware's version.
+	Model, Firmware string
+	// Serial, if not nil, returns the board's own serial: the Pico's flash
+	// ID, the ESP32's eFuse MAC (embedded/device); "" when it has none.
+	Serial func() string
+	// DigitalIn reads an input; DigitalOut drives an output; AnalogIn
+	// reads an analog input, 0 .. 4095.
+	DigitalIn  map[string]func() bool
+	DigitalOut map[string]func(bool)
+	AnalogIn   map[string]func() int
+	// SetInput, if not nil, sets an input from the host (op set): a
+	// board in software has it, hardware has not.
+	SetInput func(addr string, v any) error
+}
+
+// Safe sets every output low: the safe state.
+func (b *Board) Safe() {
+	for _, set := range b.DigitalOut {
+		set(false)
+	}
+}
+
+// Supported reports whether the board has the point p, with a type it fits.
+func (b *Board) Supported(p Point) error {
+	addr, typ := strings.ToUpper(p.Address), strings.ToUpper(p.Type)
+	_, din := b.DigitalIn[addr]
+	_, dout := b.DigitalOut[addr]
+	_, ain := b.AnalogIn[addr]
+	switch {
+	case din || dout:
+		if typ != "BOOL" {
+			return fmt.Errorf("%s is a digital point: BOOL, not %s", p.Address, p.Type)
+		}
+	case ain:
+		switch typ {
+		case "SINT", "USINT", "INT", "UINT", "DINT", "UDINT", "LINT", "ULINT",
+			"BYTE", "WORD", "DWORD", "LWORD", "REAL", "LREAL":
+		default:
+			return fmt.Errorf("%s is an analog input (0..4095): not a %s", p.Address, p.Type)
+		}
+	default:
+		return fmt.Errorf("%s is not wired on this board", p.Address)
+	}
+	return nil
+}
+
+// Point is an I/O point of a test, as begin lists them.
+type Point struct {
+	Address string `json:"address"`
+	Type    string `json:"type"`
+}
+
+// Identity is what the controller says of itself (op identify), the
+// same as sil.Identity with Download added.
+type Identity struct {
+	Serial   string `json:"serial"`
+	Model    string `json:"model"`
+	Firmware string `json:"firmware,omitempty"`
+	// Download reports whether it takes a program (the update ops): it
+	// runs a PLC with program slots.
+	Download bool `json:"download"`
+}
+
+// Status is the state of the program the controller runs (op status).
+type Status struct {
+	// Slot is the slot the program runs from; -1 is the golden image.
+	Slot int `json:"slot"`
+	// Checksum is the image's (harden.Image.Checksum), the same the
+	// image op of the WebAssembly module reports.
+	Checksum uint32 `json:"checksum"`
+	// Scans counts the scans since the controller started.
+	Scans int64 `json:"scans"`
+	// Trial is true while a new program runs on trial.
+	Trial bool `json:"trial"`
+	// Updating is true from update.begin until the program committed
+	// runs (the scan after the switch), or the update is aborted.
+	Updating bool `json:"updating"`
+	// Running is false when the PLC stopped (Stopped says why).
+	Running bool `json:"running"`
+	// Rollbacks counts the programs rolled back; RollbackErr is the fault
+	// that rolled back the last.
+	Rollbacks   int    `json:"rollbacks"`
+	RollbackErr string `json:"rollbackErr,omitempty"`
+	// Faults counts the restarts and rollbacks; Fault is the last fault.
+	Faults int    `json:"faults"`
+	Fault  string `json:"fault,omitempty"`
+	// Stopped is why the PLC stopped, when it has.
+	Stopped string `json:"stopped,omitempty"`
+	// Licence is what Controller.LicenceStatus says, when the firmware
+	// has one.
+	Licence any `json:"licence,omitempty"`
+	// Inputs and Outputs are the program's located variables after the
+	// last scan, by address.
+	Inputs  map[string]any `json:"inputs,omitempty"`
+	Outputs map[string]any `json:"outputs,omitempty"`
+}
+
+// message is a request of the protocol, or an error reply.
+type message struct {
+	Op      string         `json:"op,omitempty"`
+	Test    string         `json:"test,omitempty"`
+	Points  []Point        `json:"points,omitempty"`
+	Inputs  map[string]any `json:"inputs,omitempty"`
+	Outputs map[string]any `json:"outputs,omitempty"`
+	// update.begin: the image's size; update.write: the part, base64.
+	Size int    `json:"size,omitempty"`
+	Data string `json:"data,omitempty"`
+	// Replies: identify's Identity, status's Status, or an error.
+	Identity *Identity `json:"identity,omitempty"`
+	Status   *Status   `json:"status,omitempty"`
+	Error    string    `json:"error,omitempty"`
+}
+
+// plcState is what status reports of the PLC, copied between scans.
+type plcState struct {
+	slot        int
+	checksum    uint32
+	trial       bool
+	rollbacks   int
+	faults      int
+	rollbackErr error
+}
+
+// Errors of the controller.
+var (
+	// ErrNoProgram is the error of the program ops on a board served as
+	// a rig alone.
+	ErrNoProgram = errors.New("rig: this board runs no program")
+	// ErrNotScanning is the error of a program op when the PLC's scans
+	// do not come: Run has not started, or has stopped.
+	ErrNotScanning = errors.New("rig: the program is not scanning")
+	// ErrNoRun is the error of read and write outside a run.
+	ErrNoRun = errors.New("rig: no run: begin first")
+)
+
+// op is a program op, run by the PLC's goroutine between scans.
+type op struct {
+	f    func() error
+	done chan error
+}
+
+// Controller serves a Board, and the PLC that runs on it when it has one.
+type Controller struct {
+	Board *Board
+	// PLC, if not nil, is the program: New sets its SafeState, OnHold and
+	// HoldDuringUpdate, and the firmware passes OnScan to its Run.
+	PLC *harden.PLC
+	// HostTimeout is how long the host may say nothing within a run before
+	// the outputs are made safe; 0 is DefaultHostTimeout.
+	HostTimeout time.Duration
+	// Ops, if not nil, are the firmware's own ops by name (a licence, a
+	// ticket): a hook gets the request line and returns the reply, which
+	// is sent as it is (nil for {}), or an error. They come before the
+	// controller's own ops, on the goroutine that serves the host.
+	Ops map[string]func(req []byte) (any, error)
+	// LicenceStatus, if not nil, is what status reports as licence.
+	LicenceStatus func() any
+
+	mu       sync.Mutex
+	running  bool // a test's run: the host drives the pins
+	timedOut bool
+	points   []Point
+	last     time.Time
+	scans    int64
+	updating bool
+	// pending is a committed update the PLC has not switched to yet:
+	// status says updating until the scan after the switch, or until a
+	// rollback, so a host never begins the next download too soon.
+	pending          bool
+	pendingFrom      int
+	pendingRollbacks int
+	// plc is the PLC's state as of the last scan or hold, taken on the
+	// PLC's goroutine (snapshot): status reads it, not the PLC, which the
+	// host's goroutine must not touch while Run runs.
+	plc     plcState
+	fault   error
+	stopped error
+	inputs  map[string]any
+	outputs map[string]any
+	ops     chan op
+}
+
+// New returns a controller for board. plc may be nil: the board is then a
+// rig alone. With a PLC, its SafeState makes the board safe, an update
+// holds the scans (HoldDuringUpdate, OnHold), and the firmware runs it
+// with c.OnScan:
+//
+//	program.Run(0, c.OnScan)
+func New(board *Board, plc *harden.PLC) *Controller {
+	c := &Controller{Board: board, PLC: plc, ops: make(chan op, 4), inputs: map[string]any{}, outputs: map[string]any{}}
+	if plc != nil {
+		c.plc = plcState{slot: -1, checksum: plc.GoldenChecksum} // until the first scan
+		safe := plc.SafeState
+		plc.SafeState = func(err error) {
+			board.Safe()
+			c.mu.Lock()
+			if err != harden.ErrUpdating {
+				c.fault = err
+			}
+			c.mu.Unlock()
+			if safe != nil {
+				safe(err)
+			}
+		}
+		plc.HoldDuringUpdate = true
+		plc.OnHold = func() {
+			c.mu.Lock()
+			c.snapshot()
+			c.mu.Unlock()
+			c.pump()
+		}
+	}
+	return c
+}
+
+// snapshot copies the PLC's state for status. On the PLC's goroutine,
+// under c.mu.
+func (c *Controller) snapshot() {
+	p := c.PLC
+	c.plc = plcState{slot: p.Active(), checksum: p.Image().Checksum(), trial: p.OnTrial(),
+		rollbacks: p.Rollbacks, faults: p.Faults, rollbackErr: p.RollbackErr}
+	if c.pending && (c.plc.slot != c.pendingFrom || c.plc.rollbacks != c.pendingRollbacks) {
+		c.pending = false // switched to the new program, or rolled back
+	}
+}
+
+// Stopped records that the PLC's Run returned with err: status says so.
+func (c *Controller) Stopped(err error) {
+	c.mu.Lock()
+	c.stopped = err
+	if err == nil {
+		c.stopped = errors.New("the program ended")
+	}
+	c.mu.Unlock()
+}
+
+// Handle answers one request, a line of the protocol, with its reply and
+// a newline: what a firmware's serial loop writes back.
+func (c *Controller) Handle(line []byte) []byte {
+	rep := c.handle(line)
+	out, err := json.Marshal(rep)
+	if err != nil {
+		out = []byte(`{"error":"cannot encode the reply"}`)
+	}
+	return append(out, '\n')
+}
+
+// Tick makes the outputs safe when the host has said nothing for
+// HostTimeout within a run: a firmware calls it while it waits for a byte;
+// Serve calls it itself.
+func (c *Controller) Tick() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running && time.Since(c.last) > c.timeout() {
+		c.Board.Safe()
+		c.running, c.timedOut = false, true
+	}
+}
+
+// Serve serves the protocol on rw, a line a request, until rw ends or ctx
+// is done. A host that goes away within a run ends it, the outputs safe.
+func (c *Controller) Serve(ctx context.Context, rw io.ReadWriter) error {
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		t := time.NewTicker(200 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				c.Tick()
+			}
+		}
+	}()
+	defer c.endRun()
+	in := bufio.NewReaderSize(rw, 64<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line, err := readLine(in)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+		if _, err := rw.Write(c.Handle(line)); err != nil {
+			return err
+		}
+	}
+}
+
+func readLine(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+		if len(line)+len(chunk) > MaxLine {
+			return nil, errors.New("rig: line too long")
+		}
+		line = append(line, chunk...)
+		if !isPrefix {
+			return line, nil
+		}
+	}
+}
+
+// endRun ends a test's run, the outputs safe.
+func (c *Controller) endRun() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.running {
+		c.Board.Safe()
+		c.running = false
+	}
+}
+
+func (c *Controller) timeout() time.Duration {
+	if c.HostTimeout > 0 {
+		return c.HostTimeout
+	}
+	return DefaultHostTimeout
+}
+
+// handle answers one request.
+func (c *Controller) handle(line []byte) any {
+	var req message
+	if err := json.Unmarshal(line, &req); err != nil {
+		return message{Error: "not a rig protocol request: " + err.Error()}
+	}
+	if f, ok := c.Ops[req.Op]; ok {
+		rep, err := f(line)
+		if err != nil {
+			return message{Error: err.Error()}
+		}
+		if rep == nil {
+			return message{}
+		}
+		return rep
+	}
+	var err error
+	switch strings.ToLower(req.Op) {
+	case "identify":
+		id := c.identity()
+		return message{Identity: &id}
+	case "status":
+		s := c.status()
+		return message{Status: &s}
+	case "set":
+		err = c.set(req.Inputs)
+	case "update.begin":
+		size := req.Size
+		err = c.do(func() error {
+			if e := c.PLC.BeginUpdate(size); e != nil {
+				return e
+			}
+			c.setUpdating(true)
+			return nil
+		})
+	case "update.write":
+		var part []byte
+		if part, err = base64.StdEncoding.DecodeString(req.Data); err == nil {
+			err = c.do(func() error {
+				if e := c.PLC.WriteUpdate(part); e != nil {
+					c.setUpdating(false)
+					return e
+				}
+				return nil
+			})
+		}
+	case "update.commit":
+		err = c.do(func() error {
+			c.setUpdating(false)
+			if e := c.PLC.CommitUpdate(); e != nil {
+				return e
+			}
+			c.mu.Lock()
+			c.pending, c.pendingFrom, c.pendingRollbacks = true, c.PLC.Active(), c.PLC.Rollbacks
+			c.mu.Unlock()
+			return nil
+		})
+	case "update.abort":
+		err = c.do(func() error {
+			c.PLC.AbortUpdate()
+			c.setUpdating(false)
+			return nil
+		})
+	case "begin":
+		err = c.begin(req.Points)
+	case "end":
+		c.endRun()
+	case "read":
+		var in map[string]any
+		if in, err = c.read(); err == nil {
+			return message{Inputs: in}
+		}
+	case "write":
+		err = c.write(req.Outputs)
+	default:
+		err = fmt.Errorf("unknown op %q", req.Op)
+	}
+	if err != nil {
+		return message{Error: err.Error()}
+	}
+	return message{}
+}
+
+func (c *Controller) identity() Identity {
+	id := Identity{Model: c.Board.Model, Firmware: c.Board.Firmware}
+	if c.Board.Serial != nil {
+		id.Serial = c.Board.Serial()
+	}
+	id.Download = c.PLC != nil && c.PLC.Images != nil
+	return id
+}
+
+func (c *Controller) status() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := Status{Slot: -1, Scans: c.scans, Updating: c.updating || c.pending}
+	if c.PLC != nil {
+		p := c.plc
+		s.Slot, s.Checksum, s.Trial = p.slot, p.checksum, p.trial
+		s.Rollbacks, s.Faults = p.rollbacks, p.faults
+		if p.rollbackErr != nil {
+			s.RollbackErr = p.rollbackErr.Error()
+		}
+		s.Running = c.stopped == nil
+		if c.stopped != nil {
+			s.Stopped = c.stopped.Error()
+		}
+	}
+	if c.fault != nil {
+		s.Fault = c.fault.Error()
+	}
+	if c.LicenceStatus != nil {
+		s.Licence = c.LicenceStatus()
+	}
+	s.Inputs = copyValues(c.inputs)
+	s.Outputs = copyValues(c.outputs)
+	return s
+}
+
+func copyValues(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// set sets inputs on a board in software.
+func (c *Controller) set(inputs map[string]any) error {
+	if c.Board.SetInput == nil {
+		return errors.New("rig: this board's inputs are its pins: nothing to set")
+	}
+	for addr, v := range inputs {
+		if err := c.Board.SetInput(strings.ToUpper(addr), v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// do runs f on the PLC's goroutine, between scans, and waits for it.
+func (c *Controller) do(f func() error) error {
+	if c.PLC == nil {
+		return ErrNoProgram
+	}
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
+	if stopped != nil {
+		return fmt.Errorf("%w: %v", ErrNotScanning, stopped)
+	}
+	o := op{f: f, done: make(chan error, 1)}
+	wait := c.timeout() * 5
+	select {
+	case c.ops <- o:
+	case <-time.After(wait):
+		return ErrNotScanning
+	}
+	select {
+	case err := <-o.done:
+		return err
+	case <-time.After(wait):
+		return ErrNotScanning
+	}
+}
+
+// setUpdating records whether a download is under way, for status.
+func (c *Controller) setUpdating(on bool) {
+	c.mu.Lock()
+	c.updating = on
+	c.mu.Unlock()
+}
+
+// pump runs the program ops that wait. The PLC calls it between scans
+// (OnScan) and while an update holds the program (OnHold).
+func (c *Controller) pump() {
+	for {
+		select {
+		case o := <-c.ops:
+			o.done <- o.f()
+		default:
+			return
+		}
+	}
+}
+
+// OnScan is for PLC.Run: after each scan it drives the outputs from the
+// program's %Q variables and reads the pins into its %I variables for the
+// next scan, unless a test's run has the pins; then it runs the program
+// ops that wait.
+func (c *Controller) OnScan(m *vm.VM) {
+	c.mu.Lock()
+	io := m.IO()
+	if !c.running {
+		for addr, v := range io {
+			if set, ok := c.Board.DigitalOut[strings.ToUpper(addr)]; ok {
+				if b, ok := v.(*object.Boolean); ok {
+					set(b.Value)
+				}
+			}
+		}
+		for addr, v := range io {
+			a := strings.ToUpper(addr)
+			if get, ok := c.Board.DigitalIn[a]; ok {
+				io[addr] = &object.Boolean{Value: get()}
+			} else if get, ok := c.Board.AnalogIn[a]; ok {
+				if o := analog(v, get()); o != nil {
+					io[addr] = o
+				}
+			}
+		}
+	}
+	c.scans++
+	c.snapshot()
+	clear(c.inputs)
+	clear(c.outputs)
+	for addr, v := range io {
+		p := plain(v)
+		if p == nil {
+			continue
+		}
+		if strings.HasPrefix(strings.ToUpper(addr), "%Q") {
+			c.outputs[addr] = p
+		} else {
+			c.inputs[addr] = p
+		}
+	}
+	c.mu.Unlock()
+	c.pump()
+}
+
+// begin starts a test's run: the host drives the pins until end.
+func (c *Controller) begin(points []Point) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range points {
+		if err := c.Board.Supported(p); err != nil {
+			c.Board.Safe()
+			c.running = false
+			return err
+		}
+	}
+	c.Board.Safe()
+	c.running, c.timedOut, c.points, c.last = true, false, points, time.Now()
+	return nil
+}
+
+func (c *Controller) inRun() error {
+	if c.running {
+		c.last = time.Now()
+		return nil
+	}
+	if c.timedOut {
+		return fmt.Errorf("the host said nothing for %v: the outputs were made safe; begin again", c.timeout())
+	}
+	return ErrNoRun
+}
+
+func (c *Controller) read() (map[string]any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.inRun(); err != nil {
+		return nil, err
+	}
+	in := map[string]any{}
+	for _, p := range c.points {
+		addr := strings.ToUpper(p.Address)
+		if get, ok := c.Board.DigitalIn[addr]; ok {
+			in[p.Address] = get()
+		} else if get, ok := c.Board.AnalogIn[addr]; ok {
+			in[p.Address] = get()
+		}
+	}
+	return in, nil
+}
+
+func (c *Controller) write(outputs map[string]any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.inRun(); err != nil {
+		return err
+	}
+	for addr, v := range outputs {
+		set, ok := c.Board.DigitalOut[strings.ToUpper(addr)]
+		if !ok {
+			continue // not one of this board's: begin checked the points
+		}
+		on, ok := v.(bool)
+		if !ok {
+			return fmt.Errorf("%s: %v is not a BOOL", addr, v)
+		}
+		set(on)
+	}
+	return nil
+}
+
+// analog returns n as an object of v's kind, the value the program gave
+// the analog input to start (the compiler's integer is a LINT); nil for a
+// kind an analog input cannot be.
+func analog(v object.Object, n int) object.Object {
+	switch v.(type) {
+	case *object.SInt:
+		return &object.SInt{Value: int8(n)}
+	case *object.USInt:
+		return &object.USInt{Value: uint8(n)}
+	case *object.Int:
+		return &object.Int{Value: int16(n)}
+	case *object.LInt:
+		return &object.LInt{Value: int64(n)}
+	case *object.ULInt:
+		return &object.ULInt{Value: uint64(n)}
+	case *object.Byte:
+		return &object.Byte{Value: byte(n)}
+	case *object.LWord:
+		return &object.LWord{Value: uint64(n)}
+	case *object.UInt:
+		return &object.UInt{Value: uint16(n)}
+	case *object.DInt:
+		return &object.DInt{Value: int32(n)}
+	case *object.UDInt:
+		return &object.UDInt{Value: uint32(n)}
+	case *object.Word:
+		return &object.Word{Value: uint16(n)}
+	case *object.DWord:
+		return &object.DWord{Value: uint32(n)}
+	case *object.Real:
+		return &object.Real{Value: float64(n)}
+	case *object.LReal:
+		return &object.LReal{Value: float64(n)}
+	}
+	return nil
+}
+
+// plain returns v as a JSON value; nil for a kind status does not report.
+func plain(v object.Object) any {
+	switch x := v.(type) {
+	case *object.Boolean:
+		return x.Value
+	case *object.SInt:
+		return x.Value
+	case *object.Int:
+		return x.Value
+	case *object.DInt:
+		return x.Value
+	case *object.LInt:
+		return x.Value
+	case *object.USInt:
+		return x.Value
+	case *object.UInt:
+		return x.Value
+	case *object.UDInt:
+		return x.Value
+	case *object.ULInt:
+		return x.Value
+	case *object.Byte:
+		return x.Value
+	case *object.Word:
+		return x.Value
+	case *object.DWord:
+		return x.Value
+	case *object.LWord:
+		return x.Value
+	case *object.Real:
+		return x.Value
+	case *object.LReal:
+		return x.Value
+	case *object.String:
+		return x.Value
+	case *object.Time:
+		return x.Inspect()
+	}
+	return nil
+}
