@@ -169,6 +169,16 @@ type message struct {
 	Error    string    `json:"error,omitempty"`
 }
 
+// plcState is what status reports of the PLC, copied between scans.
+type plcState struct {
+	slot        int
+	checksum    uint32
+	trial       bool
+	rollbacks   int
+	faults      int
+	rollbackErr error
+}
+
 // Errors of the controller.
 var (
 	// ErrNoProgram is the error of the program ops on a board served as
@@ -217,11 +227,15 @@ type Controller struct {
 	pending          bool
 	pendingFrom      int
 	pendingRollbacks int
-	fault            error
-	stopped          error
-	inputs           map[string]any
-	outputs          map[string]any
-	ops              chan op
+	// plc is the PLC's state as of the last scan or hold, taken on the
+	// PLC's goroutine (snapshot): status reads it, not the PLC, which the
+	// host's goroutine must not touch while Run runs.
+	plc     plcState
+	fault   error
+	stopped error
+	inputs  map[string]any
+	outputs map[string]any
+	ops     chan op
 }
 
 // New returns a controller for board. plc may be nil: the board is then a
@@ -233,6 +247,7 @@ type Controller struct {
 func New(board *Board, plc *harden.PLC) *Controller {
 	c := &Controller{Board: board, PLC: plc, ops: make(chan op, 4), inputs: map[string]any{}, outputs: map[string]any{}}
 	if plc != nil {
+		c.plc = plcState{slot: -1, checksum: plc.GoldenChecksum} // until the first scan
 		safe := plc.SafeState
 		plc.SafeState = func(err error) {
 			board.Safe()
@@ -246,9 +261,25 @@ func New(board *Board, plc *harden.PLC) *Controller {
 			}
 		}
 		plc.HoldDuringUpdate = true
-		plc.OnHold = c.pump
+		plc.OnHold = func() {
+			c.mu.Lock()
+			c.snapshot()
+			c.mu.Unlock()
+			c.pump()
+		}
 	}
 	return c
+}
+
+// snapshot copies the PLC's state for status. On the PLC's goroutine,
+// under c.mu.
+func (c *Controller) snapshot() {
+	p := c.PLC
+	c.plc = plcState{slot: p.Active(), checksum: p.Image().Checksum(), trial: p.OnTrial(),
+		rollbacks: p.Rollbacks, faults: p.Faults, rollbackErr: p.RollbackErr}
+	if c.pending && (c.plc.slot != c.pendingFrom || c.plc.rollbacks != c.pendingRollbacks) {
+		c.pending = false // switched to the new program, or rolled back
+	}
 }
 
 // Stopped records that the PLC's Run returned with err: status says so.
@@ -386,7 +417,7 @@ func (c *Controller) handle(line []byte) any {
 			if e := c.PLC.BeginUpdate(size); e != nil {
 				return e
 			}
-			c.updating = true
+			c.setUpdating(true)
 			return nil
 		})
 	case "update.write":
@@ -394,7 +425,7 @@ func (c *Controller) handle(line []byte) any {
 		if part, err = base64.StdEncoding.DecodeString(req.Data); err == nil {
 			err = c.do(func() error {
 				if e := c.PLC.WriteUpdate(part); e != nil {
-					c.updating = false
+					c.setUpdating(false)
 					return e
 				}
 				return nil
@@ -402,17 +433,19 @@ func (c *Controller) handle(line []byte) any {
 		}
 	case "update.commit":
 		err = c.do(func() error {
-			c.updating = false
+			c.setUpdating(false)
 			if e := c.PLC.CommitUpdate(); e != nil {
 				return e
 			}
+			c.mu.Lock()
 			c.pending, c.pendingFrom, c.pendingRollbacks = true, c.PLC.Active(), c.PLC.Rollbacks
+			c.mu.Unlock()
 			return nil
 		})
 	case "update.abort":
 		err = c.do(func() error {
 			c.PLC.AbortUpdate()
-			c.updating = false
+			c.setUpdating(false)
 			return nil
 		})
 	case "begin":
@@ -448,11 +481,12 @@ func (c *Controller) status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := Status{Slot: -1, Scans: c.scans, Updating: c.updating || c.pending}
-	if p := c.PLC; p != nil {
-		s.Slot, s.Checksum, s.Trial = p.Active(), p.Image().Checksum(), p.OnTrial()
-		s.Rollbacks, s.Faults = p.Rollbacks, p.Faults
-		if p.RollbackErr != nil {
-			s.RollbackErr = p.RollbackErr.Error()
+	if c.PLC != nil {
+		p := c.plc
+		s.Slot, s.Checksum, s.Trial = p.slot, p.checksum, p.trial
+		s.Rollbacks, s.Faults = p.rollbacks, p.faults
+		if p.rollbackErr != nil {
+			s.RollbackErr = p.rollbackErr.Error()
 		}
 		s.Running = c.stopped == nil
 		if c.stopped != nil {
@@ -520,6 +554,13 @@ func (c *Controller) do(f func() error) error {
 	}
 }
 
+// setUpdating records whether a download is under way, for status.
+func (c *Controller) setUpdating(on bool) {
+	c.mu.Lock()
+	c.updating = on
+	c.mu.Unlock()
+}
+
 // pump runs the program ops that wait. The PLC calls it between scans
 // (OnScan) and while an update holds the program (OnHold).
 func (c *Controller) pump() {
@@ -560,9 +601,7 @@ func (c *Controller) OnScan(m *vm.VM) {
 		}
 	}
 	c.scans++
-	if c.pending && (c.PLC.Active() != c.pendingFrom || c.PLC.Rollbacks != c.pendingRollbacks) {
-		c.pending = false // switched to the new program, or rolled back
-	}
+	c.snapshot()
 	clear(c.inputs)
 	clear(c.outputs)
 	for addr, v := range io {
