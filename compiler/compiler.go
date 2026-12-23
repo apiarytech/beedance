@@ -38,6 +38,25 @@ type CompiledProgram struct {
 	ConfigGlobals []Variable
 }
 
+// Bytecodes returns the program's initialization and its cyclic part, as
+// harden.ImageOf reads them.
+func (p *CompiledProgram) Bytecodes() (init, scan *Bytecode) {
+	return p.InitBytecode, p.CyclicBytecode
+}
+
+// RetainVariables returns the global slots of the program's retained
+// variables, and their names and types as a layout, in declaration order,
+// as harden.ImageOf reads them.
+func (p *CompiledProgram) RetainVariables() (slots []int, layout []string) {
+	for _, v := range p.Variables {
+		if v.Retain && !v.Constant && v.Global >= 0 {
+			slots = append(slots, v.Global)
+			layout = append(layout, v.Name, v.Type)
+		}
+	}
+	return slots, layout
+}
+
 // Variable is a program variable as a host sees it while the program runs:
 // in a global slot of the VM (VM.Globals), or, for a located variable, in the
 // VM's I/O image under its address (VM.IO).
@@ -4094,14 +4113,10 @@ func (c *Compiler) emitConstant(index int) {
 	c.emit(code.OpConstant, index)
 }
 
-// Bytecode holds the compiled instructions and the constant pool for a program or function.
-type Bytecode struct {
-	Instructions code.Instructions
-	Constants    []object.Object
-	// Lines maps the instructions to the statements of the source, for a
-	// debugger.
-	Lines []object.SourceLine
-}
+// Bytecode holds the compiled instructions and the constant pool for a
+// program or function: vm.Bytecode, which lives with the VM so that a
+// firmware links no compiler.
+type Bytecode = object.Bytecode
 
 // CompilationScope represents a single level of scope during compilation,
 // holding the instructions and instruction history for that scope.

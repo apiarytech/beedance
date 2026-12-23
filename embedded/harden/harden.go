@@ -26,7 +26,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/apiarytech/beedance/compiler"
 	"github.com/apiarytech/beedance/object"
 	"github.com/apiarytech/beedance/vm"
 )
@@ -201,7 +200,7 @@ func appendFunction(b []byte, fn *object.CompiledFunction) []byte {
 // reads. Given the slices of an earlier call, cut to length 0, it
 // allocates nothing more for the same image (but for structs among the
 // constants).
-func appendSegments(segs []segment, buf []byte, bcs []*compiler.Bytecode) ([]segment, []byte) {
+func appendSegments(segs []segment, buf []byte, bcs []*object.Bytecode) ([]segment, []byte) {
 	lo := len(buf)
 	flush := func() {
 		if len(buf) > lo {
@@ -241,7 +240,7 @@ func (s segment) bytes(buf []byte) []byte {
 // Checksum returns the CRC-32 (IEEE) of a program image: the bytecodes'
 // instructions and constants, in order. Of a compiled function it covers
 // what embedded's generated code keeps: not its name, lines or local names.
-func Checksum(bcs ...*compiler.Bytecode) uint32 {
+func Checksum(bcs ...*object.Bytecode) uint32 {
 	segs, buf := appendSegments(nil, nil, bcs)
 	var crc uint32
 	for _, s := range segs {
@@ -257,7 +256,7 @@ func Checksum(bcs ...*compiler.Bytecode) uint32 {
 // kept from pass to pass, so a pass allocates nothing.
 type Scrubber struct {
 	want uint32
-	bcs  []*compiler.Bytecode
+	bcs  []*object.Bytecode
 	segs []segment
 	buf  []byte
 	pass bool // a pass is under way
@@ -268,7 +267,7 @@ type Scrubber struct {
 
 // NewScrubber returns a Scrubber of the image bcs, which should checksum
 // to want.
-func NewScrubber(want uint32, bcs ...*compiler.Bytecode) *Scrubber {
+func NewScrubber(want uint32, bcs ...*object.Bytecode) *Scrubber {
 	return &Scrubber{want: want, bcs: bcs}
 }
 
