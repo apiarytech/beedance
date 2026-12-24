@@ -190,7 +190,7 @@ err := program.Run(0, readAndDrivePins)
 A copy of the `RETAIN` variables holds their names' and types' fingerprint.
 A program whose `RETAIN` variables changed starts cold rather than load
 another program's values. Elementary types, strings, dates and times,
-arrays and structs are kept. A variable holding anything else, such as a
+enumerated values, arrays and structs are kept. A variable holding anything else, such as a
 TON with its internal state, starts at its initial value.
 
 Not covered: the VM's stack and the program's other variables in RAM
@@ -203,6 +203,9 @@ scan time and RAM.
 A program goes to the PLC as a program image: `beedance -iec FILE -image
 OUT` writes one (`harden.EncodeImage`). It holds the bytecode, the
 `RETAIN` variables, the built-in functions it calls by name, and a CRC.
+A `TYPE`'s definition is in it by its kind and name alone: the program
+never reads the definition, and the instructions that make its variables
+hold the rest. Enumerated values are kept whole.
 
 | Step | Call | What happens |
 |---|---|---|
@@ -286,7 +289,7 @@ Differences from the VM:
 
 | | VM (`harden.PLC`) | Transpiled (`Firmware`) |
 |---|---|---|
-| `RETAIN` kept | elementary types, strings, dates, arrays, structs | elementary types, strings, dates, arrays of them |
+| `RETAIN` kept | elementary types, strings, dates, enumerated values, arrays, structs | elementary types, strings, dates, arrays of them |
 | what is checked | the bytecode in RAM, restored from flash | the code in flash, not restorable |
 | shared `TRUE`/`FALSE` | checked and repaired | none: a `BOOL` is a value |
 | a new program while it runs | two slots, trial, rollback | a new firmware at a reset, through the bootloader (Pico): trial, rollback |

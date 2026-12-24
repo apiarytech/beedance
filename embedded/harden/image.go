@@ -18,6 +18,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/apiarytech/beedance/ast"
 	"github.com/apiarytech/beedance/code"
 	"github.com/apiarytech/beedance/object"
 	"github.com/apiarytech/beedance/vm"
@@ -176,7 +177,8 @@ func DecodeImage(data []byte) (Image, error) {
 }
 
 // any reads a constant: a value appendValue wrote, but a struct, or a
-// function appendFunction wrote with its instructions after.
+// function appendFunction wrote with its instructions after. A TYPE's
+// definition comes back with its name alone, as it was encoded.
 func (d *decoder) any() object.Object {
 	switch tag := d.u8(); tag {
 	case tagNull:
@@ -241,6 +243,15 @@ func (d *decoder) any() object.Object {
 			a.Elements = append(a.Elements, d.any())
 		}
 		return a
+	case tagEnumValue:
+		typeName, name := d.str(), d.str()
+		return &object.EnumeratedValue{TypeName: typeName, Value: name, Number: int64(d.u64())}
+	case tagStructDefinition:
+		return &object.StructDefinition{Name: &ast.Identifier{Value: d.str()}}
+	case tagEnumDefinition:
+		return &object.EnumDefinition{Name: &ast.Identifier{Value: d.str()}}
+	case tagArrayDefinition:
+		return &object.ArrayDefinition{Name: &ast.Identifier{Value: d.str()}}
 	case tagFunction:
 		fn := &object.CompiledFunction{NumLocals: int(d.u32()), NumParameters: int(d.u32())}
 		for _, names := range []*[]string{&fn.ParameterNames, &fn.OutputNames} {
