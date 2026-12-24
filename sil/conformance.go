@@ -85,11 +85,22 @@ VAR_INPUT x : SINT; END_VAR
 VAR_OUTPUT y : SINT; END_VAR
 y := x;
 END_FUNCTION_BLOCK
+FUNCTION DBL_IEC6 : DINT
+VAR_IN_OUT v : ARRAY[*] OF INT; n : INT; END_VAR
+v[LOWER_BOUND(v, 1)] := v[LOWER_BOUND(v, 1)] * 2;
+n := n * 2;
+DBL_IEC6 := v[LOWER_BOUND(v, 1)];
+END_FUNCTION
+FUNCTION_BLOCK FBIO_IEC6
+VAR_IN_OUT s : SINT; END_VAR
+s := s + 1;
+END_FUNCTION_BLOCK
 PROGRAM TEST_IEC6
 VAR_OUTPUT failures : INT; done : BOOL;
   s : SINT := 127; i : INT := 32767; u : USINT := 255; ui : UINT; d : DINT := 2147483647; m : INT := -32768; k : INT; l : LINT;
 END_VAR
 VAR f : FB_IEC6; arr : ARRAY[0..1] OF SINT; v : INT := 200; p : PAIR_IEC6; END_VAR
+VAR io : ARRAY[0..0] OF INT := [20000]; ion : INT := 20000; ior : DINT; ios : SINT := 127; fio : FBIO_IEC6; END_VAR
 s := s + 1; i := i + 1; u := u + 1; d := d + 1; m := m - 1; k := 300 * 300; ui := -1;
 l := 2147483647; l := l + 1;
 f(x := v);
@@ -97,6 +108,10 @@ arr[1] := v;
 p.a := v;
 IF s <> -128 OR i <> -32768 OR u <> 0 OR ui <> 65535 OR d <> -2147483648 OR m <> 32767 OR k <> 24464 OR l <> 2147483648 THEN failures := failures + 1; END_IF;
 IF f.y <> -56 OR arr[1] <> -56 OR p.a <> -56 THEN failures := failures + 1; END_IF;
+// Written through a VAR_IN_OUT, an element or a scalar wraps as it is assigned.
+ior := DBL_IEC6(io, ion);
+fio(s := ios);
+IF ior <> -25536 OR io[0] <> -25536 OR ion <> -25536 OR ios <> -128 THEN failures := failures + 1; END_IF;
 done := TRUE;
 END_PROGRAM
 `,

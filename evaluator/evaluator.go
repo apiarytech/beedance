@@ -1633,6 +1633,10 @@ func assignValue(node ast.Node, left ast.Expression, val object.Object, env *obj
 			case *object.Constant:
 				return newError(node, "cannot assign to constant variable '%s'", target.Value)
 			case *object.Pointer:
+				// A narrow integer written through a VAR_IN_OUT wraps.
+				if decl, ok := env.Declaration(target.Value); ok {
+					val = wrapToType(decl.DataType, val)
+				}
 				if v.Env == nil {
 					ioMap[v.Name] = val
 				} else {
@@ -4021,6 +4025,11 @@ func extendFunctionEnv(def object.Object, args []ast.Expression, callEnv *object
 			paramName := arg.Name.Value
 			// Check if this is a VAR_IN_OUT parameter
 			if isInOutParam(paramName, def) {
+				// Its declaration says what the pointer cannot: a narrow
+				// integer written through it wraps, a STRING(n) is cut.
+				if decl := findParamDecl(def, paramName); decl != nil {
+					targetEnv.SetDeclaration(paramName, decl)
+				}
 				// The argument must be a variable identifier to be passed by reference.
 				if argIdent, ok := arg.Value.(*ast.Identifier); ok {
 					// Check if the argument being passed is itself a VAR_IN_OUT from the calling function's perspective.
@@ -4072,6 +4081,7 @@ func extendFunctionEnv(def object.Object, args []ast.Expression, callEnv *object
 
 			// Check if the parameter is VAR_IN_OUT
 			if isInOutParam(paramDecl.Name.Value, def) {
+				targetEnv.SetDeclaration(paramDecl.Name.Value, paramDecl) // as for a named argument
 				// The argument must be a variable identifier to be passed by reference.
 				if argIdent, ok := arg.(*ast.Identifier); ok {
 					// Check if the argument being passed is itself a VAR_IN_OUT from the calling function's perspective.
