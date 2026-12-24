@@ -235,6 +235,8 @@ type Controller struct {
 	stopped error
 	inputs  map[string]any
 	outputs map[string]any
+	sum     uint32              // the checksum of the image sumOf, for status
+	sumOf   [2]*object.Bytecode // the image sum is of
 	ops     chan op
 }
 
@@ -275,7 +277,13 @@ func New(board *Board, plc *harden.PLC) *Controller {
 // under c.mu.
 func (c *Controller) snapshot() {
 	p := c.PLC
-	c.plc = plcState{slot: p.Active(), checksum: p.Image().Checksum(), trial: p.OnTrial(),
+	im := p.Image()
+	if im.Init != c.sumOf[0] || im.Scan != c.sumOf[1] {
+		// The checksum encodes the image's constants afresh: once an
+		// image, not once a scan, on a board whose heap is small.
+		c.sum, c.sumOf = im.Checksum(), [2]*object.Bytecode{im.Init, im.Scan}
+	}
+	c.plc = plcState{slot: p.Active(), checksum: c.sum, trial: p.OnTrial(),
 		rollbacks: p.Rollbacks, faults: p.Faults, rollbackErr: p.RollbackErr}
 	if c.pending && (c.plc.slot != c.pendingFrom || c.plc.rollbacks != c.pendingRollbacks) {
 		c.pending = false // switched to the new program, or rolled back
@@ -592,7 +600,11 @@ func (c *Controller) OnScan(m *vm.VM) {
 		for addr, v := range io {
 			a := strings.ToUpper(addr)
 			if get, ok := c.Board.DigitalIn[a]; ok {
-				io[addr] = &object.Boolean{Value: get()}
+				// A new object only on a change: the VM may hold its shared
+				// TRUE and FALSE here, so never a write in place.
+				if b, ok := v.(*object.Boolean); !ok || b.Value != get() {
+					io[addr] = &object.Boolean{Value: get()}
+				}
 			} else if get, ok := c.Board.AnalogIn[a]; ok {
 				if o := analog(v, get()); o != nil {
 					io[addr] = o
