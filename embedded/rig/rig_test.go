@@ -178,10 +178,14 @@ func TestDownloadRunsOnThePins(t *testing.T) {
 		t.Fatalf("I/O %v %v", s.Inputs, s.Outputs)
 	}
 
-	// The button pressed: the lamp follows, on the pin and in status.
+	// The button pressed: the lamp follows, on the pin and in status. set
+	// applies one input at a time and a scan can fall between the two, so
+	// the status waited for has both: the lamp lit and the analog read.
 	call(t, c, `{"op":"set","inputs":{"%IX0.0":true,"%IW0":1000}}`, nil)
-	s = until(t, c, "the lamp lit", func(s Status) bool { return s.Outputs["%QX0.1"] == true })
-	if !v.Output(1) || s.Inputs["%IW0"] != float64(1000) {
+	s = until(t, c, "the lamp lit and the analog read", func(s Status) bool {
+		return s.Outputs["%QX0.1"] == true && s.Inputs["%IW0"] == float64(1000)
+	})
+	if !v.Output(1) {
 		t.Fatalf("pin %v, status %+v", v.Output(1), s)
 	}
 	fails(t, c, `{"op":"set","inputs":{"%QX0.0":true}}`, "not an input")
