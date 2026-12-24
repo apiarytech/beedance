@@ -118,6 +118,11 @@ type Rig struct {
 	// DefaultRigTimeout. On a connection without deadlines (a Windows COM
 	// port) a request that times out closes the connection.
 	Timeout time.Duration
+	// Part and Gap, if both are set, write a request Part bytes at a time,
+	// Gap apart: a board whose receive buffer is small, and that cannot
+	// always read while its program scans, keeps up.
+	Part int
+	Gap  time.Duration
 
 	mu    sync.Mutex
 	conn  io.ReadWriteCloser
@@ -283,6 +288,30 @@ func (r *Rig) typeOf(addr string) string {
 // call sends req and reads its reply, within ctx's deadline when the
 // connection has deadlines.
 func (r *Rig) call(ctx context.Context, req rigMessage) (rigMessage, error) {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return rigMessage{}, err
+	}
+	line, err := r.Request(ctx, b)
+	if err != nil {
+		return rigMessage{}, fmt.Errorf("rig %s: %w", req.Op, err)
+	}
+	var rep rigMessage
+	dec := json.NewDecoder(strings.NewReader(string(line)))
+	dec.UseNumber()
+	if err := dec.Decode(&rep); err != nil {
+		return rigMessage{}, fmt.Errorf("rig %s: %w", req.Op, err)
+	}
+	if rep.Error != "" {
+		return rep, fmt.Errorf("rig %s: %s", req.Op, rep.Error)
+	}
+	return rep, nil
+}
+
+// Request sends line, a request of the rig protocol with no newline, and
+// returns the reply's line as it came, an error reply too: for an op this
+// client has no method for, such as embedded/rig's trace.
+func (r *Rig) Request(ctx context.Context, line []byte) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	timeout := r.Timeout
@@ -303,17 +332,20 @@ func (r *Rig) call(ctx context.Context, req rigMessage) (rigMessage, error) {
 		stop := context.AfterFunc(ctx, func() { r.conn.Close() })
 		defer func() { timer.Stop(); stop() }()
 	}
-	if err := writeLine(r.conn, req); err != nil {
-		return rigMessage{}, fmt.Errorf("rig %s: %w", req.Op, err)
+	out := append(line[:len(line):len(line)], '\n')
+	for len(out) > 0 {
+		n := len(out)
+		if r.Part > 0 && r.Gap > 0 {
+			n = min(n, r.Part)
+		}
+		if _, err := r.conn.Write(out[:n]); err != nil {
+			return nil, err
+		}
+		if out = out[n:]; len(out) > 0 {
+			time.Sleep(r.Gap)
+		}
 	}
-	var rep rigMessage
-	if err := readLine(r.in, &rep); err != nil {
-		return rigMessage{}, fmt.Errorf("rig %s: %w", req.Op, err)
-	}
-	if rep.Error != "" {
-		return rep, fmt.Errorf("rig %s: %s", req.Op, rep.Error)
-	}
-	return rep, nil
+	return readRaw(r.in)
 }
 
 // ServeRig serves the rig protocol on conn with h, the rig's own I/O, until
@@ -470,21 +502,29 @@ func writeLine(w io.Writer, m rigMessage) error {
 }
 
 func readLine(r *bufio.Reader, m *rigMessage) error {
-	var line []byte
-	for {
-		chunk, isPrefix, err := r.ReadLine()
-		if err != nil {
-			return err
-		}
-		line = append(line, chunk...)
-		if len(line) > MaxRigLine {
-			return fmt.Errorf("line longer than %d bytes", MaxRigLine)
-		}
-		if !isPrefix {
-			break
-		}
+	line, err := readRaw(r)
+	if err != nil {
+		return err
 	}
 	dec := json.NewDecoder(strings.NewReader(string(line)))
 	dec.UseNumber()
 	return dec.Decode(m)
+}
+
+// readRaw reads one line, without its newline.
+func readRaw(r *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err != nil {
+			return nil, err
+		}
+		line = append(line, chunk...)
+		if len(line) > MaxRigLine {
+			return nil, fmt.Errorf("line longer than %d bytes", MaxRigLine)
+		}
+		if !isPrefix {
+			return line, nil
+		}
+	}
 }

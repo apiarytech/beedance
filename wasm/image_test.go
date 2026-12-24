@@ -56,9 +56,11 @@ END_PROGRAM`
 	if !strings.Contains(e.Error, "Nope") {
 		t.Fatalf("error %q", e.Error)
 	}
-	json.Unmarshal(New().Handle([]byte(`{"op":"image","source":`+jsonString(src)+`,"program":"OnlyIO"}`)), &e)
-	if !strings.Contains(e.Error, "located") {
-		t.Fatalf("error %q", e.Error)
+	// Located variables alone: an image all the same.
+	var only imageReply
+	json.Unmarshal(New().Handle([]byte(`{"op":"image","source":`+jsonString(src)+`,"program":"OnlyIO"}`)), &only)
+	if only.Program != "OnlyIO" || only.Image == "" {
+		t.Fatalf("OnlyIO: %+v", only)
 	}
 }
 

@@ -52,9 +52,6 @@ func imageOp(req Request) (imageReply, error) {
 		return imageReply{}, fmt.Errorf("compile: %w", err)
 	}
 	im := harden.ImageOf(compiled)
-	if im.Globals == 0 {
-		return imageReply{}, fmt.Errorf("%s declares only located (AT) variables: a program image needs a variable of its own", decl.Name.Value)
-	}
 	data, err := harden.EncodeImage(im)
 	if err != nil {
 		return imageReply{}, err

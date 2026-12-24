@@ -66,9 +66,30 @@ const (
 	tagHash
 	tagNull
 	tagFunction
+	// tagTimeOfDaySec and tagDateAndTimeSec are TOD and DT as seconds and
+	// nanoseconds since 1970. tagTimeOfDay and tagDateAndTime, nanoseconds
+	// alone, overflowed outside 1678 to 2262, a TOD's year 0 always; they
+	// are still read, written no more.
+	tagTimeOfDaySec
+	tagDateAndTimeSec
 	// tagSkip stands for a value of a type the encoding does not cover.
 	tagSkip byte = 0xFF
 )
+
+// appendUnix appends t as seconds and nanoseconds since 1970.
+func appendUnix(b []byte, t time.Time) []byte {
+	return appendU32(appendU64(b, uint64(t.Unix())), uint32(t.Nanosecond()))
+}
+
+// unix reads what appendUnix wrote, after a tag of seconds, or the
+// nanoseconds of an old tag.
+func (d *decoder) unix(tag byte) time.Time {
+	if tag == tagTimeOfDay || tag == tagDateAndTime {
+		return time.Unix(0, int64(d.u64()))
+	}
+	sec := int64(d.u64())
+	return time.Unix(sec, int64(d.u32()))
+}
 
 func appendU64(b []byte, v uint64) []byte { return binary.LittleEndian.AppendUint64(b, v) }
 func appendU32(b []byte, v uint32) []byte { return binary.LittleEndian.AppendUint32(b, v) }
@@ -128,9 +149,9 @@ func appendValue(b []byte, o object.Object) (_ []byte, ok bool) {
 		y, m, d := v.Value.Date()
 		return append(appendU32(append(b, tagDate), uint32(y)), byte(m), byte(d)), true
 	case *object.TimeOfDay:
-		return appendU64(append(b, tagTimeOfDay), uint64(v.Value.UnixNano())), true
+		return appendUnix(append(b, tagTimeOfDaySec), v.Value), true
 	case *object.DateAndTime:
-		return appendU64(append(b, tagDateAndTime), uint64(v.Value.UnixNano())), true
+		return appendUnix(append(b, tagDateAndTimeSec), v.Value), true
 	case *object.Array:
 		b = appendU32(appendU64(append(b, tagArray), uint64(v.LowerBound)), uint32(len(v.Elements)))
 		ok = true
@@ -352,7 +373,7 @@ func (d *decoder) value(like object.Object) (_ object.Object, ok bool) {
 	if tag == tagSkip {
 		return like, true
 	}
-	if tag != want[0] {
+	if tag != want[0] && !(tag == tagTimeOfDay && want[0] == tagTimeOfDaySec) && !(tag == tagDateAndTime && want[0] == tagDateAndTimeSec) {
 		return nil, false
 	}
 	switch v := like.(type) {
@@ -407,9 +428,9 @@ func (d *decoder) value(like object.Object) (_ object.Object, ok bool) {
 		y, m, day := int(int32(d.u32())), time.Month(d.u8()), int(d.u8())
 		return &object.Date{Value: time.Date(y, m, day, 0, 0, 0, 0, v.Value.Location())}, true
 	case *object.TimeOfDay:
-		return &object.TimeOfDay{Value: time.Unix(0, int64(d.u64())).In(v.Value.Location())}, true
+		return &object.TimeOfDay{Value: d.unix(tag).In(v.Value.Location())}, true
 	case *object.DateAndTime:
-		return &object.DateAndTime{Value: time.Unix(0, int64(d.u64())).In(v.Value.Location())}, true
+		return &object.DateAndTime{Value: d.unix(tag).In(v.Value.Location())}, true
 	case *object.Array:
 		lower, n := int64(d.u64()), int(d.u32())
 		if lower != v.LowerBound || n != len(v.Elements) {
