@@ -17,6 +17,6 @@ import (
 	"io"
 )
 
-func openSerial(path string, baud int) (io.ReadWriteCloser, error) {
+func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 	return nil, errors.New("serial rigs are supported on Linux, macOS and Windows; use a serial-to-TCP bridge")
 }

@@ -422,7 +422,8 @@ END_PROGRAM
 
 func TestOpenRigAddresses(t *testing.T) {
 	ctx := context.Background()
-	for _, addr := range []string{"serial:", "serial:/dev/x?speed=9600", "serial:/dev/x?baud=0"} {
+	for _, addr := range []string{"serial:", "serial:/dev/x?speed=9600", "serial:/dev/x?baud=0",
+		"serial:/dev/x?dtr=yes", "serial:/dev/x?baud=9600&rts=", "serial:?baud=9600"} {
 		if _, err := OpenRig(ctx, addr); err == nil {
 			t.Errorf("%q accepted", addr)
 		}
@@ -602,5 +603,31 @@ func TestRigDownload(t *testing.T) {
 	}
 	if err := r2.SetInputs(ctx, nil); err == nil || !strings.Contains(err.Error(), "nothing to set") {
 		t.Fatalf("plain rig set: %v", err)
+	}
+}
+
+func TestParseSerial(t *testing.T) {
+	on, off := true, false
+	for _, c := range []struct {
+		rest     string
+		path     string
+		baud     int
+		dtr, rts *bool
+	}{
+		{"COM3", "COM3", DefaultBaud, nil, nil},
+		{"//dev/ttyUSB0?baud=9600", "dev/ttyUSB0", 9600, nil, nil},
+		{"COM3?baud=115200&dtr=off", "COM3", 115200, &off, nil},
+		{"COM3?dtr=off&rts=off", "COM3", DefaultBaud, &off, &off},
+		{"/dev/ttyACM0?rts=on&baud=57600&dtr=on", "/dev/ttyACM0", 57600, &on, &on},
+	} {
+		path, baud, l, err := parseSerial(c.rest)
+		if err != nil {
+			t.Errorf("%q: %v", c.rest, err)
+			continue
+		}
+		same := func(a, b *bool) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+		if path != c.path || baud != c.baud || !same(l.dtr, c.dtr) || !same(l.rts, c.rts) {
+			t.Errorf("%q: %q %d dtr %v rts %v", c.rest, path, baud, l.dtr, l.rts)
+		}
 	}
 }

@@ -53,12 +53,12 @@ type commTimeouts struct {
 	WriteTotalTimeoutConstant   uint32
 }
 
-// openSerial opens a COM port raw, 8N1 at baud, DTR on and RTS off (a USB
-// CDC device such as a Pico sends only with DTR on; on an ESP32 board the
-// bridge's RTS is wired to the chip's reset, so RTS on would hold it in
-// reset for as long as the port is open); reads return as soon as a byte
-// arrives.
-func openSerial(path string, baud int) (io.ReadWriteCloser, error) {
+// openSerial opens a COM port raw, 8N1 at baud, DTR on and RTS off unless
+// l says otherwise (a USB CDC device such as a Pico sends only with DTR
+// on; on an ESP32 board the bridge's RTS is wired to the chip's reset, so
+// RTS on would hold it in reset for as long as the port is open, and DTR
+// often to its BOOT pin); reads return as soon as a byte arrives.
+func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 	if !strings.HasPrefix(path, `\\.\`) {
 		path = `\\.\` + path // the device namespace: COM10 and above need it
 	}
@@ -76,11 +76,18 @@ func openSerial(path string, baud int) (io.ReadWriteCloser, error) {
 	const (
 		fBinary          = 1 << 0
 		fDtrControlOn    = 1 << 4
+		fRtsControlOn    = 1 << 12
 		dtrRtsAndControl = 0x3<<4 | 0x3<<12 | 1<<1 | 1<<2 | 1<<3 | 1<<6 | 1<<8 | 1<<9 // fParity..fInX, flow
 	)
 	d.BaudRate = uint32(baud)
-	d.Flags = d.Flags&^dtrRtsAndControl | fBinary | fDtrControlOn // RTS control off: the line low
-	d.ByteSize, d.Parity, d.StopBits = 8, 0, 0                    // 8N1
+	d.Flags = d.Flags&^dtrRtsAndControl | fBinary
+	if l.dtr == nil || *l.dtr {
+		d.Flags |= fDtrControlOn
+	}
+	if l.rts != nil && *l.rts {
+		d.Flags |= fRtsControlOn
+	}
+	d.ByteSize, d.Parity, d.StopBits = 8, 0, 0 // 8N1
 	if ok, _, err := procSetCommState.Call(h, uintptr(unsafe.Pointer(&d))); ok == 0 {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %v", path, err)

@@ -18,9 +18,9 @@ import (
 	"unsafe"
 )
 
-// openSerial opens a serial port raw, 8N1 at baud, reads blocking until a
-// byte arrives.
-func openSerial(path string, baud int) (io.ReadWriteCloser, error) {
+// openSerial opens a serial port raw, 8N1 at baud, its control lines as l
+// asks, reads blocking until a byte arrives.
+func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return nil, err
@@ -42,7 +42,32 @@ func openSerial(path string, baud int) (io.ReadWriteCloser, error) {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %w", path, err)
 	}
+	if err := setLines(f, l); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("control lines of %s: %w", path, err)
+	}
 	return f, nil
+}
+
+// setLines raises or drops the lines l names, and leaves the others.
+func setLines(f *os.File, l lines) error {
+	for _, c := range []struct {
+		on  *bool
+		bit int32
+	}{{l.dtr, syscall.TIOCM_DTR}, {l.rts, syscall.TIOCM_RTS}} {
+		if c.on == nil {
+			continue
+		}
+		req := uintptr(syscall.TIOCMBIC)
+		if *c.on {
+			req = syscall.TIOCMBIS
+		}
+		bit := c.bit
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), req, uintptr(unsafe.Pointer(&bit))); errno != 0 {
+			return errno
+		}
+	}
+	return nil
 }
 
 func termios(f *os.File, req uintptr, t *syscall.Termios) error {
