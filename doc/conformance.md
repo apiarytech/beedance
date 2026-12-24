@@ -34,7 +34,7 @@ The program runs but gives a wrong value, or the engines disagree.
 | IEC-3 | String escapes are not decoded: `$'`, `$$`, `$N`, `$L`, `$R`, `$T`, `$P`, `$hh` (and `$"`, `$hhhh` in `WSTRING`) | E V G | M | Done 2026-10-14 |
 | IEC-4 | `STRING(n)` does not cut a longer value to `n` characters (also function block inputs, and WSTRING(n) in Go) | E V | S | Done 2026-10-14 |
 | IEC-5 | `LEN` of a `WSTRING` counts bytes, not characters (`"héllo"` is 6) | E V G | S | Done 2026-10-14 |
-| IEC-6 | Integer overflow: `SINT` 127 + 1 wraps in Go, not on the evaluator and the VM; one behaviour on every engine | E V G | M | Done 2026-10-14 |
+| IEC-6 | Integer overflow: `SINT` 127 + 1 wraps in Go, not on the evaluator and the VM; one behaviour on every engine. Also written through a `VAR_IN_OUT` (an element of an array, `ARRAY[*]` or not, or a scalar): the VM and the evaluator did not wrap there (#65, 2026-12-23) | E V G | M | Done 2026-10-14 |
 | IEC-7 | `REAL_TO_STRING` and `TIME_TO_STRING` differ by engine (`1.500000` / `1.5`, `1s` / `T#1s`); IEC's form on every engine | E V G | S | Done 2026-10-14 |
 
 ## Phase 2: works on some engines only

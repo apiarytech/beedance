@@ -1127,6 +1127,9 @@ func (c *Compiler) compileNode(node ast.Node) error {
 				param.IsReadOnly = false
 				c.symbolTable.store[strings.ToUpper(p.Name.Value)] = param
 				inOutIndices[i-len(node.VarInputs)] = param.Index
+				// Its declaration types what is written through it: a
+				// narrow integer wraps (wrapAssignedInteger).
+				c.scopes[c.scopeIndex].varDecls[p.Name.Value] = p
 			}
 		}
 		if err := c.prepareParameters(params); err != nil {
