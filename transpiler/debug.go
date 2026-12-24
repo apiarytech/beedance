@@ -107,6 +107,12 @@ func (t *Transpiler) debugLocals(name string, returnType ast.Expression, inputs,
 // transpileDebugVars writes the dbgVars method of the struct typeName: its
 // variables of blocks, after those of the struct it extends, if any.
 func (t *Transpiler) transpileDebugVars(typeName, extends string, blocks ...[]*ast.VarDeclStatement) {
+	t.writeDebugVars(typeName, extends, nil, blocks...)
+}
+
+// writeDebugVars is transpileDebugVars, with externals, Go globals, listed
+// after the struct's own variables.
+func (t *Transpiler) writeDebugVars(typeName, extends string, externals []*ast.VarDeclStatement, blocks ...[]*ast.VarDeclStatement) {
 	if !t.Debug {
 		return
 	}
@@ -132,7 +138,42 @@ func (t *Transpiler) transpileDebugVars(typeName, extends string, blocks ...[]*a
 			t.write("\tout = append(out, %s)\n", t.debugVarLiteral(decl.Name.Value, address, "p."+decl.Name.Value, decl.DataType))
 		}
 	}
+	for _, decl := range externals {
+		t.write("\tout = append(out, %s)\n", t.debugVarLiteral(decl.Name.Value, "", decl.Name.Value, decl.DataType))
+	}
 	t.write("\treturn out\n}\n\n")
+}
+
+// globalDefined reports whether a VAR_GLOBAL declares name, at the top
+// level or in a configuration or its resources: a Go global holds it.
+func (t *Transpiler) globalDefined(name string) bool {
+	if t.configGlobals[name] {
+		return true
+	}
+	for _, decl := range t.globalDecls {
+		if decl.Name != nil && decl.Name.Value == name {
+			return true
+		}
+	}
+	return false
+}
+
+// transpileProgramDebugVars writes the dbgVars method of a PROGRAM: its
+// variables, then its VAR_EXTERNAL ones, which are Go globals, so the
+// debugger lists them as on the VM.
+func (t *Transpiler) transpileProgramDebugVars(prog *ast.ProgramDeclaration) {
+	if !t.Debug {
+		return
+	}
+	var externals []*ast.VarDeclStatement
+	for _, block := range prog.VarExternal {
+		for _, decl := range block.Vars {
+			if decl != nil && decl.Name != nil && decl.DataType != nil && t.globalDefined(decl.Name.Value) {
+				externals = append(externals, decl)
+			}
+		}
+	}
+	t.writeDebugVars(prog.Name.Value, "", externals, prog.VarInputs, prog.VarOutputs, prog.Vars)
 }
 
 // debugVarLiteral is a dbgVar for the variable name of type dataType, held
@@ -142,7 +183,8 @@ func (t *Transpiler) debugVarLiteral(name, address, expr string, dataType ast.Ex
 	if ad, ok := dataType.(*ast.ArrayDefinition); ok {
 		typ = ad.String()
 	}
-	lit := fmt.Sprintf("dbgVar{Name: %q, Type: %q, Address: %q", name, typ, address)
+	// The debugger names it as the source does, not as Go must (go_names.go).
+	lit := fmt.Sprintf("dbgVar{Name: %q, Type: %q, Address: %q", t.iecName(name), typ, address)
 	text, set, members := t.debugAccess(expr, dataType)
 	if text != "" {
 		lit += ", Text: " + text
@@ -215,9 +257,11 @@ func (t *Transpiler) debugArrayAccess(expr string, ad *ast.ArrayDefinition) (tex
 	if !ok {
 		return "", "", ""
 	}
-	elem := t.debugVarLiteral("", "", expr+"[i]", ad.DataType)
-	elem = strings.Replace(elem, `Name: ""`, fmt.Sprintf(`Name: "[" + strconv.FormatInt(int64(i)+%d, 10) + "]"`, low), 1)
-	return "", "", fmt.Sprintf("func() []dbgVar { out := make([]dbgVar, 0, len(%s)); for i := range %s { out = append(out, %s) }; return out }", expr, expr, elem)
+	// The closures' own names have a double underscore, which no IEC name
+	// has, so a variable named i, out, v or err is not hidden.
+	elem := t.debugVarLiteral("", "", expr+"[dbg__i]", ad.DataType)
+	elem = strings.Replace(elem, `Name: ""`, fmt.Sprintf(`Name: "[" + strconv.FormatInt(int64(dbg__i)+%d, 10) + "]"`, low), 1)
+	return "", "", fmt.Sprintf("func() []dbgVar { dbg__out := make([]dbgVar, 0, len(%s)); for dbg__i := range %s { dbg__out = append(dbg__out, %s) }; return dbg__out }", expr, expr, elem)
 }
 
 // debugFamily is how a value of the elementary IEC type typ is read and
@@ -251,28 +295,28 @@ func debugScalar(expr, goType, family string) (text, set, members string) {
 	switch family {
 	case "bool":
 		return fmt.Sprintf("func() string { return dbgBoolText(bool(%s)) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseBool(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseBool(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	case "int":
 		return fmt.Sprintf("func() string { return strconv.FormatInt(int64(%s), 10) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseInt(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseInt(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	case "uint":
 		return fmt.Sprintf("func() string { return strconv.FormatUint(uint64(%s), 10) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseUint(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseUint(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	case "bits":
 		return fmt.Sprintf("func() string { return \"16#\" + strconv.FormatUint(uint64(%s), 16) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseUint(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseUint(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	case "real":
 		return fmt.Sprintf("func() string { return dbgRealText(float64(%s)) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseReal(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseReal(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	case "string":
 		return fmt.Sprintf("func() string { return \"'\" + string(%s) + \"'\" }", expr),
-			fmt.Sprintf("func(s string) error { %s = %s(dbgParseString(s)); return nil }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { %s = %s(dbgParseString(dbg__s)); return nil }", expr, goType), ""
 	case "wstring":
 		return fmt.Sprintf("func() string { return `\"` + string(%s) + `\"` }", expr),
-			fmt.Sprintf("func(s string) error { %s = %s(dbgParseString(s)); return nil }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { %s = %s(dbgParseString(dbg__s)); return nil }", expr, goType), ""
 	case "time":
 		return fmt.Sprintf("func() string { return dbgTimeText(time.Duration(%s)) }", expr),
-			fmt.Sprintf("func(s string) error { v, err := dbgParseTime(s); if err == nil { %s = %s(v) }; return err }", expr, goType), ""
+			fmt.Sprintf("func(dbg__s string) error { dbg__v, dbg__err := dbgParseTime(dbg__s); if dbg__err == nil { %s = %s(dbg__v) }; return dbg__err }", expr, goType), ""
 	}
 	return fmt.Sprintf("func() string { return fmt.Sprint(%s) }", expr), "", ""
 }

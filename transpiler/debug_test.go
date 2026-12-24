@@ -113,7 +113,7 @@ func TestDebugHooks(t *testing.T) {
 		`dbgVar{Name: "t", Type: "TON", Address: "", Members: func() []dbgVar`,
 		`dbgVar{Name: "x", Type: "BOOL", Address: "%IX0.0"`,
 		`dbgVar{Name: "col", Type: "Color", Address: "", Text: func() string { return strconv.FormatInt(int64(p.col), 10) }`,
-		`Name: "[" + strconv.FormatInt(int64(i)+1, 10) + "]"`,
+		`Name: "[" + strconv.FormatInt(int64(dbg__i)+1, 10) + "]"`,
 		`{Address: "%IX0.0", Type: "BOOL"`,
 		`{Address: "%QW1", Type: "INT"`,
 		"func dbgPoints() []dbgPoint",

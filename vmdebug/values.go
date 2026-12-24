@@ -512,8 +512,9 @@ func (s *Session) resolveWith(name string, values bool) (target, error) {
 func parseValue(typ, text string) (object.Object, error) {
 	text = strings.TrimSpace(text)
 	upper := strings.ToUpper(typ)
+	// A quoted string is the value itself, a # in it included ('T#1s').
 	if i := strings.Index(text, "#"); i > 0 && !strings.ContainsAny(text[:i], "0123456789") &&
-		upper != "TIME" {
+		upper != "TIME" && !strings.ContainsAny(text[:i], `'"`) {
 		text = text[i+1:] // INT#5, BOOL#TRUE
 	}
 	var v any

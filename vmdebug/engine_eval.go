@@ -63,12 +63,15 @@ type evalEngine struct {
 	userPOU map[string]bool
 	decls   []Variable
 	located map[string]string // address by upper-case name
-	env     *object.Environment
-	progEnv *object.Environment
-	call    *ast.Program // "Name();"
-	rows    map[int]bool
-	first   int
-	budget  int64
+	// externals are the program's VAR_EXTERNAL names, upper-case: held by
+	// a scope around the program's, or by a pointer to one.
+	externals map[string]bool
+	env       *object.Environment
+	progEnv   *object.Environment
+	call      *ast.Program // "Name();"
+	rows      map[int]bool
+	first     int
+	budget    int64
 
 	hook    func(site) bool
 	running bool // a scan's goroutine is alive: running or parked in the hook
@@ -115,11 +118,62 @@ func newEvalEngine(img *image, o Options, acquire func() error) (*evalEngine, er
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("init: %s", strings.Join(errs, "; "))
 	}
-	e := &evalEngine{name: img.name, userPOU: img.userPOU, env: env, progEnv: prog.Env, call: call, budget: o.Budget,
+	// A program a configuration's resource runs is run as that instance,
+	// which sees the resource's VAR_GLOBAL (k := rg), as package sil does
+	// and as the VM and the go engine see it.
+	runEnv, progEnv := env, prog.Env
+	if resName, instName := configuredInstance(program, img.name); instName != "" {
+		resEnv := env
+		if resObj, ok := env.Get(resName); ok && resName != "" {
+			if res, isRes := resObj.(*object.FunctionBlockInstance); isRes {
+				resEnv = res.Env
+			}
+		}
+		if instObj, ok := resEnv.Get(instName); ok {
+			if inst, isInst := instObj.(*object.ProgramInstance); isInst {
+				if c, errs := parseSource(instName + "();"); len(errs) == 0 {
+					runEnv, progEnv, call = resEnv, inst.Env, c
+				}
+			}
+		}
+	}
+	e := &evalEngine{name: img.name, userPOU: img.userPOU, env: runEnv, progEnv: progEnv, call: call, budget: o.Budget,
 		located: map[string]string{}, paused: make(chan struct{}), resume: make(chan struct{}), done: make(chan error, 1)}
 	e.decls, e.located = declVariables(img.decl)
+	e.externals = map[string]bool{}
+	for _, block := range img.decl.VarExternal {
+		for _, d := range block.Vars {
+			if d != nil && d.Name != nil {
+				e.externals[strings.ToUpper(d.Name.Value)] = true
+			}
+		}
+	}
 	e.rows, e.first = sourceRows(img)
 	return e, nil
+}
+
+// configuredInstance returns the resource and the instance of the first
+// PROGRAM ... WITH ... : name of the configurations in program, or "" for
+// both; the resource is "" for the single-resource form.
+func configuredInstance(program *ast.Program, name string) (resource, instance string) {
+	for _, s := range program.Statements {
+		config, ok := s.(*ast.ConfigurationDeclaration)
+		if !ok {
+			continue
+		}
+		for _, res := range config.Resources {
+			for _, p := range res.Programs {
+				if p.TypeName == nil || p.InstanceName == nil || !strings.EqualFold(p.TypeName.Value, name) {
+					continue
+				}
+				if res.IsImplicit || res.Name == nil {
+					return "", p.InstanceName.Value
+				}
+				return res.Name.Value, p.InstanceName.Value
+			}
+		}
+	}
+	return "", ""
 }
 
 // parseSource parses source.
@@ -142,7 +196,7 @@ func (e *evalEngine) Read(path []string) (object.Object, bool) {
 	if len(path) == 0 {
 		return nil, false
 	}
-	top, ok := e.progEnv.GetRaw(path[0])
+	top, ok := e.lookup(path[0])
 	if !ok {
 		return nil, false
 	}
@@ -154,18 +208,41 @@ func (e *evalEngine) Read(path []string) (object.Object, bool) {
 	return unwrap(o), ok && o != nil
 }
 
-// deref is o as a variable's value: a constant's value, a located
-// variable's from the I/O image.
-func (e *evalEngine) deref(o object.Object) object.Object {
-	o = unwrap(o)
-	if p, ok := o.(*object.Pointer); ok && p.Env == nil {
-		return evaluator.IO()[p.Name]
+// lookup is the variable name of the program: its own, or a VAR_EXTERNAL
+// held by a scope around it.
+func (e *evalEngine) lookup(name string) (object.Object, bool) {
+	if o, ok := e.progEnv.GetRaw(name); ok {
+		return o, true
 	}
-	return o
+	if e.externals[strings.ToUpper(name)] {
+		return e.progEnv.Get(name)
+	}
+	return nil, false
+}
+
+// deref is o as a variable's value: a constant's value, a located
+// variable's from the I/O image, an external's where it is held.
+func (e *evalEngine) deref(o object.Object) object.Object {
+	for range 8 { // a pointer to a pointer, not a cycle
+		o = unwrap(o)
+		p, ok := o.(*object.Pointer)
+		if !ok {
+			return o
+		}
+		if p.Env == nil {
+			return evaluator.IO()[p.Name]
+		}
+		next, found := p.Env.Get(p.Name)
+		if !found {
+			return nil
+		}
+		o = next
+	}
+	return nil
 }
 
 func (e *evalEngine) Write(path []string, o object.Object) error {
-	cur, ok := e.progEnv.GetRaw(path[0])
+	cur, ok := e.lookup(path[0])
 	if !ok {
 		return fmt.Errorf("%s has no variable %s", e.name, path[0])
 	}
@@ -173,11 +250,16 @@ func (e *evalEngine) Write(path []string, o object.Object) error {
 		if _, constant := cur.(*object.Constant); constant {
 			return fmt.Errorf("%s is a constant", path[0])
 		}
-		if p, located := cur.(*object.Pointer); located && p.Env == nil {
-			evaluator.IO()[p.Name] = o
+		if p, isPtr := cur.(*object.Pointer); isPtr {
+			if p.Env == nil {
+				evaluator.IO()[p.Name] = o
+				return nil
+			}
+			// An external: the global it refers to, not the pointer.
+			p.Env.Assign(p.Name, o)
 			return nil
 		}
-		e.progEnv.Set(path[0], o)
+		e.progEnv.Assign(path[0], o)
 		return nil
 	}
 	parent, ok := e.Read(path[:len(path)-1])
