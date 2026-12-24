@@ -787,8 +787,10 @@ func evalSFCProgram(program *ast.SFCProgram, env *object.Environment) object.Obj
 	}
 	sfc.ActiveSteps[sfc.InitialStepName] = true
 	sfc.Steps[sfc.InitialStepName].IsActive = true
-	// Set the activation time for the initial step.
-	sfc.Steps[sfc.InitialStepName].ActivationTime = nowFunc()
+	// The initial step's time starts at the first scan (evalSFCCycle), as
+	// the VM's step timer does, not when the program is built: a scan
+	// clock advanced before the first scan would otherwise count that
+	// interval too (IEC-12).
 
 	// Return the initialized SFC object. The caller (e.g., a test or a scheduler) is responsible for cycling it.
 	return sfc
@@ -816,6 +818,14 @@ func assignActionFlag(env *object.Environment, action *object.Action) {
 
 func evalSFCCycle(sfc *object.SFC, env *object.Environment) object.Object {
 	actions := sfcActions(sfc)
+
+	// A step active with no start time is the initial step at the first
+	// scan: its time starts now.
+	for name := range sfc.ActiveSteps {
+		if step := sfc.Steps[name]; step != nil && step.ActivationTime.IsZero() {
+			step.ActivationTime = nowFunc()
+		}
+	}
 
 	// Phase 1: Evaluate Action Control Logic
 	for _, action := range actions {
