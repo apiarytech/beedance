@@ -26,7 +26,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/apiarytech/beedance/ast"
 	"github.com/apiarytech/beedance/object"
+	"github.com/apiarytech/beedance/token"
 	"github.com/apiarytech/beedance/vm"
 )
 
@@ -72,6 +74,16 @@ const (
 	// are still read, written no more.
 	tagTimeOfDaySec
 	tagDateAndTimeSec
+	// tagEnumValue is an enumerated value: its type's name, its name and
+	// its number.
+	tagEnumValue
+	// tagStructDefinition, tagEnumDefinition and tagArrayDefinition are a
+	// TYPE's definition by its name alone. A program keeps the definition
+	// in a global and never reads it: what the type holds is in the
+	// instructions that make its variables.
+	tagStructDefinition
+	tagEnumDefinition
+	tagArrayDefinition
 	// tagSkip stands for a value of a type the encoding does not cover.
 	tagSkip byte = 0xFF
 )
@@ -161,6 +173,15 @@ func appendValue(b []byte, o object.Object) (_ []byte, ok bool) {
 			ok = ok && eok
 		}
 		return b, ok
+	case *object.EnumeratedValue:
+		b = appendString(appendString(append(b, tagEnumValue), v.TypeName), v.Value)
+		return appendU64(b, uint64(v.Number)), true
+	case *object.StructDefinition:
+		return appendString(append(b, tagStructDefinition), definitionName(v.Name)), true
+	case *object.EnumDefinition:
+		return appendString(append(b, tagEnumDefinition), definitionName(v.Name)), true
+	case *object.ArrayDefinition:
+		return appendString(append(b, tagArrayDefinition), definitionName(v.Name)), true
 	case *object.Hash:
 		keys := sortedKeys(v)
 		b = appendU32(append(b, tagHash), uint32(len(keys)))
@@ -174,6 +195,14 @@ func appendValue(b []byte, o object.Object) (_ []byte, ok bool) {
 		return b, ok
 	}
 	return append(b, tagSkip), false
+}
+
+// definitionName is a TYPE definition's name, "" when it has none.
+func definitionName(id *ast.Identifier) string {
+	if id == nil {
+		return ""
+	}
+	return id.Value
 }
 
 // sortedKeys are h's keys in a fixed order.
@@ -443,6 +472,12 @@ func (d *decoder) value(like object.Object) (_ object.Object, ok bool) {
 			}
 		}
 		return out, true
+	case *object.EnumeratedValue:
+		typeName, name, number := d.str(), d.str(), int64(d.u64())
+		if !token.SameIdent(typeName, v.TypeName) {
+			return nil, false
+		}
+		return &object.EnumeratedValue{TypeName: typeName, Value: name, Number: number}, true
 	case *object.Hash:
 		keys := sortedKeys(v)
 		if int(d.u32()) != len(keys) {
