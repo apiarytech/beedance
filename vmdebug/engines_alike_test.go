@@ -14,6 +14,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/apiarytech/beedance/sil"
 )
@@ -127,6 +128,49 @@ END_PROGRAM`,
 					t.Errorf("after a write and a scan:\n got %s\nwant %s", got, tc.afterSet)
 				}
 			})
+		}
+	}
+}
+
+// TestEnginesStepTheSame checks that a chart's timed steps move at the
+// same scan on every engine: the evaluator once started the initial step's
+// time when the program was built, a scan before the VM, and left S0 a
+// scan early (IEC-12 in beespace's golden suite).
+func TestEnginesStepTheSame(t *testing.T) {
+	engines := []Engine{EngineVM, EngineEvaluator}
+	if sil.GoEngineAvailable() == nil && !testing.Short() {
+		engines = append(engines, EngineGo)
+	}
+	trace := map[Engine][]string{}
+	for _, e := range engines {
+		s, err := Load(sil.Conformance["IEC-12"], Options{Engine: e, Interval: 10 * time.Millisecond})
+		if err != nil {
+			t.Fatal(e, err)
+		}
+		for range 8 {
+			if _, err := s.StepScan(context.Background()); err != nil {
+				t.Fatal(e, err)
+			}
+			var out []string
+			for _, v := range s.Globals() {
+				switch v.Name {
+				case "failures", "done", "n", "wasX", "tAt":
+					out = append(out, v.Name+"="+v.Text())
+				}
+			}
+			trace[e] = append(trace[e], strings.Join(out, " "))
+		}
+		s.Close()
+	}
+	want := trace[EngineVM]
+	if want[3] != "failures=0 done=FALSE n=4 wasX=TRUE tAt=T#0s" {
+		t.Errorf("vm, scan 4: %s", want[3])
+	}
+	for _, e := range engines[1:] {
+		for i := range want {
+			if trace[e][i] != want[i] {
+				t.Errorf("%s, scan %d: %s\n vm: %s", e, i+1, trace[e][i], want[i])
+			}
 		}
 	}
 }

@@ -45,7 +45,7 @@ The program runs but gives a wrong value, or the engines disagree.
 | IEC-9 | A function block instance passed as `VAR_IN_OUT` to a function (`now` undefined) | G | S | Done 2026-10-14 |
 | IEC-10 | `DT + TIME`, `TOD + TIME` and the other time operators | G | S | Done 2026-10-14 |
 | IEC-11 | Array bounds given by a constant, `ARRAY[0..NMAX]` (length 0, panics) | G | S | Done 2026-10-14 |
-| IEC-12 | SFC step flags `step.X` and `step.T` | V G | M | Done 2026-10-14 |
+| IEC-12 | SFC step flags `step.X` and `step.T`. 2026-12-24: the evaluator started the initial step's `T` when the program was built, not at its first scan, so on a scan clock it left the step a scan before the VM and the Go engine; now it starts at the first scan (`TestEnginesStepTheSame`, vmdebug/engines_alike_test.go) | V G | M | Done 2026-10-14 |
 | IEC-13 | SFC action flags `action.Q` and `action.A` (`A` is `Q`: no final scan after an action ends) | V G | S | Done 2026-10-14 |
 | IEC-14 | An alias type compared with a literal (`TYPE VOLT : REAL`; `v = 230.0`) | V | S | Done 2026-10-14 |
 | IEC-15 | `BOOL#1` and `BOOL#0` | V | S | Done 2026-10-14 |
