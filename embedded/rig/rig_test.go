@@ -408,3 +408,118 @@ func TestPlainNonFinite(t *testing.T) {
 		}
 	}
 }
+
+// A trace's reply is encoded by hand (tracejson.go): each value as
+// package json would encode it.
+func TestAppendPlainIsJSON(t *testing.T) {
+	values := []object.Object{
+		&object.Boolean{Value: true}, &object.Boolean{Value: false},
+		&object.SInt{Value: -128}, &object.Int{Value: -32768}, &object.DInt{Value: 2147483647},
+		&object.LInt{Value: math.MinInt64}, &object.USInt{Value: 255}, &object.UInt{Value: 65535},
+		&object.UDInt{Value: 4294967295}, &object.ULInt{Value: math.MaxUint64},
+		&object.Byte{Value: 0xFF}, &object.Word{Value: 0xBEEF}, &object.DWord{Value: 1}, &object.LWord{Value: 0},
+		&object.Real{Value: 1.5}, &object.Real{Value: 0.1}, &object.Real{Value: -0.000125}, &object.Real{Value: 1e-7},
+		&object.LReal{Value: 1e21}, &object.LReal{Value: 3.14159265358979}, &object.LReal{Value: 0},
+		&object.LReal{Value: math.NaN()}, &object.Real{Value: math.Inf(-1)},
+		&object.String{Value: `say "hi" \ tab	nl
+<a>&b é ` + "\x01\xff"},
+		&object.Time{Value: 1500 * time.Millisecond},
+		nil,
+	}
+	for _, v := range values {
+		want, err := json.Marshal(plain(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := appendPlain(nil, plain(v))
+		var w, g any
+		if err := json.Unmarshal(want, &w); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(got, &g); err != nil {
+			t.Fatalf("%v: %s is not JSON: %v", v, got, err)
+		}
+		if fmt.Sprint(w) != fmt.Sprint(g) {
+			t.Errorf("%v: %s, package json %s", v, got, want)
+		}
+		if _, isString := plain(v).(string); !isString && string(got) != string(want) {
+			t.Errorf("%v: %s, package json %s", v, got, want)
+		}
+	}
+}
+
+// A trace's reply is the message package json would encode: the scans,
+// and an error after them.
+func TestTraceReplyIsAMessage(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:02")
+	c := New(board, nil)
+	for _, tc := range []struct{ req, want string }{
+		{fmt.Sprintf(`{"op":"trace","data":%q,"scans":3,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img), `"trace":[`},
+		{fmt.Sprintf(`{"op":"trace","data":%q,"scans":3,"set":{"2":{"%%IX0.0":5}},"addresses":["%%QX0.1"]}`, img), `"error":"scan 2: %IX0.0`},
+		{`{"op":"trace","data":"AAAA","scans":1}`, `{"error":"`},
+	} {
+		rep := c.Handle([]byte(tc.req))
+		var m message
+		if err := json.Unmarshal(rep, &m); err != nil {
+			t.Fatalf("%s is not JSON: %v", rep, err)
+		}
+		if !strings.Contains(string(rep), tc.want) || rep[len(rep)-1] != '\n' {
+			t.Errorf("%s, want %s in it", rep, tc.want)
+		}
+	}
+}
+
+// A trace's request is read by hand (tracereq.go): as package json reads
+// it into a traceRequest, its Set as a list, or refused where package
+// json refuses it.
+func TestParseTraceRequestIsJSON(t *testing.T) {
+	for _, line := range []string{
+		`{"op":"trace","data":"QkRJ\/MQ==","scans":168,"interval_us":10000,"set":{"2":{"%IX0.0":true,"%IW0":21.5},"10":{"%IX0.1":false}},"addresses":["%IX0.0","%QW0"],"slots":[0,3]}`,
+		` { "Scans" : 5 , "FROM":2, "set": null, "addresses": [], "slots": null } `,
+		`{"scans":3,"set":{"2":{"%IX0.0":"x","%IX0.1":null,"%IX0.2":1e3,"%IX0.3":-0.5}}}`,
+		`{"scans":3,"extra":{"a":[1,{"b":"c\"d"}],"e":true},"addresses":["%QX\u0030.0"]}`,
+		`{"scans":1.5}`,
+		`{"scans":"3"}`,
+		`{"scans":3,"set":{"x":{}}}`,
+		`{"scans":3`,
+		`{"scans":3}x`,
+		`[]`,
+	} {
+		var want traceRequest
+		werr := json.Unmarshal([]byte(line), &want)
+		got, gerr := parseTraceRequest([]byte(line))
+		if (werr == nil) != (gerr == nil) {
+			t.Errorf("%s: error %v, package json %v", line, gerr, werr)
+			continue
+		}
+		if werr != nil {
+			continue
+		}
+		// The inputs come as a list: as Set, a map a scan, they are the
+		// same.
+		var set map[int]map[string]any
+		if got.inputs != nil {
+			set = map[int]map[string]any{}
+			for _, in := range got.inputs {
+				if set[in.scan] == nil {
+					set[in.scan] = map[string]any{}
+				}
+				set[in.scan][in.addr] = in.value
+			}
+		}
+		for n, in := range want.Set {
+			if len(in) == 0 {
+				delete(want.Set, n) // a scan with no inputs sets none
+			}
+		}
+		if len(want.Set) == 0 && set == nil {
+			want.Set = nil
+		}
+		wantSet := want.Set
+		got.inputs, want.Set = nil, nil
+		if fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want) || fmt.Sprint(set) != fmt.Sprint(wantSet) {
+			t.Errorf("%s:\n got %#v %v\nwant %#v %v", line, got, set, want, wantSet)
+		}
+	}
+}

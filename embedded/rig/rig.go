@@ -40,6 +40,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -330,6 +331,9 @@ func (c *Controller) Stopped(err error) {
 // a newline: what a firmware's serial loop writes back.
 func (c *Controller) Handle(line []byte) []byte {
 	rep := c.handle(line)
+	if raw, ok := rep.(rawReply); ok {
+		return append(raw, '\n')
+	}
 	out, err := json.Marshal(rep)
 	if err != nil {
 		out = []byte(`{"error":"cannot encode the reply"}`)
@@ -432,12 +436,7 @@ func (c *Controller) handle(line []byte) any {
 	if _, ok := c.Ops[head.Op]; !ok && strings.EqualFold(head.Op, "trace") {
 		// A scan that failed is in the error, the scans before it in the
 		// trace.
-		tr, err := c.trace(line)
-		m := message{Trace: tr}
-		if err != nil {
-			m.Error = err.Error()
-		}
-		return m
+		return c.trace(line)
 	}
 	var req message
 	if err := json.Unmarshal(line, &req); err != nil {
@@ -592,16 +591,19 @@ func (c *Controller) do(f func() error) error {
 		return fmt.Errorf("%w: %v", ErrNotScanning, stopped)
 	}
 	o := op{f: f, done: make(chan error, 1)}
-	wait := c.timeout() * 5
+	// A timer stopped when done: time.After's would stay on a board's
+	// small heap until it fired, one for every op.
+	wait := time.NewTimer(c.timeout() * 5)
+	defer wait.Stop()
 	select {
 	case c.ops <- o:
-	case <-time.After(wait):
+	case <-wait.C:
 		return ErrNotScanning
 	}
 	select {
 	case err := <-o.done:
 		return err
-	case <-time.After(wait):
+	case <-wait.C:
 		return ErrNotScanning
 	}
 }
@@ -688,6 +690,16 @@ type traceRequest struct {
 	Set        map[int]map[string]any `json:"set"`
 	Slots      []int                  `json:"slots"`
 	Addresses  []string               `json:"addresses"`
+	// inputs are Set as parseTraceRequest reads it: a list, not a map a
+	// scan, which is most of a lesson's request on a board's heap.
+	inputs []traceInput
+}
+
+// traceInput is an input of a trace's request: set before scan.
+type traceInput struct {
+	scan  int
+	addr  string
+	value any
 }
 
 // lineBase64 decodes the base64 string of a request's field from the line
@@ -709,26 +721,62 @@ func lineBase64(line []byte, field string) ([]byte, error) {
 	return out[:n], err
 }
 
+// inputsOf gives a scan's inputs from the request's list, in one map
+// reused from scan to scan; nil for a request with none.
+func inputsOf(list []traceInput) func(int) map[string]any {
+	if list == nil {
+		return nil
+	}
+	m := map[string]any{}
+	return func(scan int) map[string]any {
+		clear(m)
+		for _, in := range list {
+			if in.scan == scan {
+				m[in.addr] = in.value
+			}
+		}
+		return m
+	}
+}
+
 // ErrTraceUpdating is trace's error while a download is under way.
 var ErrTraceUpdating = errors.New("rig: a download is under way: trace after it")
 
 // trace runs the image a request carries for its scans, from its
 // initialization, on a clock that counts scans (harden.Trace), and says
-// what each scan left. It drives no pins, and the program the controller
+// what each scan left: the reply, a message with Trace and Error, written
+// as each scan ends. It drives no pins, and the program the controller
 // runs keeps its variables: its scans wait while the trace runs, between
 // two of them.
-func (c *Controller) trace(line []byte) ([]TraceScan, error) {
-	var req traceRequest
-	if err := json.Unmarshal(line, &req); err != nil {
-		return nil, err
+func (c *Controller) trace(line []byte) rawReply {
+	out := append(make([]byte, 0, 512), `{"trace":[`...)
+	n := 0
+	end := func(err error) rawReply {
+		if n == 0 {
+			out = out[:1] // {
+		} else {
+			out = append(out, ']')
+		}
+		if err != nil {
+			if n > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, `"error":`...)
+			out = appendJSONString(out, err.Error())
+		}
+		return rawReply(append(out, '}'))
+	}
+	req, err := parseTraceRequest(line)
+	if err != nil {
+		return end(err)
 	}
 	data, err := lineBase64(line, "data")
 	if err != nil {
-		return nil, err
+		return end(err)
 	}
 	im, err := harden.DecodeImage(data)
 	if err != nil {
-		return nil, err
+		return end(err)
 	}
 	// A board's heap is small: the garbage of the requests before goes
 	// before the trace makes its VMs.
@@ -737,6 +785,7 @@ func (c *Controller) trace(line []byte) ([]TraceScan, error) {
 		Scans:     req.Scans,
 		Interval:  time.Duration(req.IntervalUs) * time.Microsecond,
 		Inputs:    req.Set,
+		InputsOf:  inputsOf(req.inputs),
 		Slots:     req.Slots,
 		Addresses: req.Addresses,
 	}
@@ -744,26 +793,35 @@ func (c *Controller) trace(line []byte) ([]TraceScan, error) {
 	if req.From < 1 {
 		req.From = 1
 	}
-	var out []TraceScan
-	var last []any
+	// Each scan as TraceScan encodes, its values left out when they are
+	// the scan before's: compared as encoded, in two buffers reused.
+	var vals, last []byte
+	sent := false
 	scan := 0
 	o.OnScan = func(s harden.TraceScan) {
 		if scan++; scan < req.From {
 			return
 		}
-		vals := make([]any, len(s.Values))
-		same := last != nil
+		vals = append(vals[:0], '[')
 		for i, v := range s.Values {
-			vals[i] = plain(v)
-			if same && vals[i] != last[i] {
-				same = false
+			if i > 0 {
+				vals = append(vals, ',')
 			}
+			vals = appendPlain(vals, plain(v))
 		}
-		t := TraceScan{Sum: s.Sum}
-		if !same {
-			t.Values, last = vals, vals
+		vals = append(vals, ']')
+		if n > 0 {
+			out = append(out, ',')
 		}
-		out = append(out, t)
+		n++
+		out = append(out, `{"sum":`...)
+		out = strconv.AppendUint(out, uint64(s.Sum), 10)
+		if !sent || !bytes.Equal(vals, last) {
+			out = append(out, `,"values":`...)
+			out = append(out, vals...)
+			last, sent = append(last[:0], vals...), true
+		}
+		out = append(out, '}')
 	}
 	run := func() error {
 		_, e := harden.Trace(im, o)
@@ -774,14 +832,19 @@ func (c *Controller) trace(line []byte) ([]TraceScan, error) {
 		busy := c.updating || c.pending
 		c.mu.Unlock()
 		if busy {
-			return nil, ErrTraceUpdating
+			return end(ErrTraceUpdating)
 		}
 		o.VMOptions, o.Every = c.PLC.VMOptions, c.PLC.Watchdog
 		err = c.do(run)
 	} else {
 		err = run()
 	}
-	return out, err
+	// What run refers to goes now: a word left on a stack that the
+	// conservative collector of TinyGo takes for a pointer to it would
+	// keep the image and the inputs on a board's heap.
+	im, o, req = harden.Image{}, harden.TraceOptions{}, traceRequest{}
+	vals, last = nil, nil
+	return end(err)
 }
 
 // begin starts a test's run: the host drives the pins until end.
