@@ -15,7 +15,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/apiarytech/beedance/code"
-	"github.com/apiarytech/beedance/compiler"
 	"github.com/apiarytech/beedance/object"
 	"github.com/apiarytech/beedance/token"
 	"math"
@@ -122,7 +121,7 @@ func WithGlobalsSize(n int) Option {
 // functions, read, write or take a reference to. It is the smallest
 // WithGlobalsSize that runs bytecode. For bytecode it cannot decode, it
 // returns GlobalsSize.
-func GlobalsNeeded(bytecode *compiler.Bytecode) int {
+func GlobalsNeeded(bytecode *object.Bytecode) int {
 	n := globalsNeeded(bytecode.Instructions)
 	for _, c := range bytecode.Constants {
 		if fn, ok := c.(*object.CompiledFunction); ok {
@@ -171,7 +170,7 @@ func optionsFor(opts []Option) options {
 }
 
 // New creates a new VM instance with the given bytecode.
-func New(bytecode *compiler.Bytecode, opts ...Option) *VM {
+func New(bytecode *object.Bytecode, opts ...Option) *VM {
 	o := optionsFor(opts)
 	return newVM(bytecode, defaultBuiltins(), make([]object.Object, o.globalsSize), o)
 }
@@ -194,7 +193,7 @@ func defaultBuiltins() []*object.Builtin {
 
 // NewWithBuiltins creates a new VM with a specific set of built-in functions.
 // This is useful for testing to avoid dependency on global state.
-func NewWithBuiltins(bytecode *compiler.Bytecode, builtins []*object.Builtin, opts ...Option) *VM {
+func NewWithBuiltins(bytecode *object.Bytecode, builtins []*object.Builtin, opts ...Option) *VM {
 	o := optionsFor(opts)
 	return newVM(bytecode, builtins, make([]object.Object, o.globalsSize), o)
 }
@@ -202,11 +201,11 @@ func NewWithBuiltins(bytecode *compiler.Bytecode, builtins []*object.Builtin, op
 // NewWithGlobalsStore creates a new VM with a pre-populated global variable
 // store, which the VM uses (and changes) in place. WithGlobalsSize does not
 // apply: s is the store.
-func NewWithGlobalsStore(bytecode *compiler.Bytecode, s []object.Object, opts ...Option) *VM {
+func NewWithGlobalsStore(bytecode *object.Bytecode, s []object.Object, opts ...Option) *VM {
 	return newVM(bytecode, defaultBuiltins(), s, optionsFor(opts))
 }
 
-func newVM(bytecode *compiler.Bytecode, builtins []*object.Builtin, globals []object.Object, o options) *VM {
+func newVM(bytecode *object.Bytecode, builtins []*object.Builtin, globals []object.Object, o options) *VM {
 	mainFn := &object.CompiledFunction{Instructions: bytecode.Instructions, Lines: bytecode.Lines}
 	mainClosure := &object.Closure{Fn: mainFn}
 	mainFrame := NewFrame(mainClosure, 0)

@@ -151,7 +151,6 @@ package $PACKAGE
 import (
 	"time"
 
-	"github.com/apiarytech/beedance/compiler"
 	"github.com/apiarytech/beedance/embedded/harden"
 	"github.com/apiarytech/beedance/object"
 	_ "github.com/apiarytech/beedance/stdlib" // the built-in functions
@@ -178,8 +177,8 @@ $SCAN_CONSTANTS	return generatedConstants
 // golden makes the program the firmware is built with, afresh.
 func golden() harden.Image {
 	return harden.Image{
-		Init:         &compiler.Bytecode{Instructions: []byte(initImage), Constants: initConstants()},
-		Scan:         &compiler.Bytecode{Instructions: []byte(scanImage), Constants: scanConstants()},
+		Init:         &object.Bytecode{Instructions: []byte(initImage), Constants: initConstants()},
+		Scan:         &object.Bytecode{Instructions: []byte(scanImage), Constants: scanConstants()},
 		Globals:      $GLOBALS,
 		RetainSlots:  []int{$RETAIN_SLOTS},
 		RetainLayout: $RETAIN_LAYOUT,

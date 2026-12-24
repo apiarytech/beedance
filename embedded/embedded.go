@@ -33,7 +33,6 @@ const goFileTemplate = `/*
 package main
 
 import (
-	"github.com/apiarytech/beedance/compiler"
 	"github.com/apiarytech/beedance/object"
 	"github.com/apiarytech/beedance/vm"
 	"fmt"
@@ -52,7 +51,7 @@ func init() {
 }
 
 func main() {
-	bytecode := &compiler.Bytecode{
+	bytecode := &object.Bytecode{
 		Instructions: generatedInstructions,
 		Constants:    generatedConstants,
 	}

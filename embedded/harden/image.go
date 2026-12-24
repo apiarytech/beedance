@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/apiarytech/beedance/code"
-	"github.com/apiarytech/beedance/compiler"
 	"github.com/apiarytech/beedance/object"
 	"github.com/apiarytech/beedance/vm"
 )
@@ -27,7 +26,7 @@ import (
 // Image is a program as a PLC runs it: its initialization, its body, and
 // what the PLC needs to know of its variables.
 type Image struct {
-	Init, Scan *compiler.Bytecode
+	Init, Scan *object.Bytecode
 	// Globals is the number of global slots the program uses.
 	Globals int
 	// RetainSlots are the global slots of the RETAIN variables, and
@@ -39,21 +38,28 @@ type Image struct {
 // Checksum is the image's checksum: Checksum(im.Init, im.Scan).
 func (im Image) Checksum() uint32 { return Checksum(im.Init, im.Scan) }
 
-// ImageOf returns the image of a compiled PROGRAM
-// (compiler.CompileProgramUnit).
-func ImageOf(prog *compiler.CompiledProgram) Image {
+// Compiled is a compiled PROGRAM as ImageOf reads it:
+// *compiler.CompiledProgram (compiler.CompileProgramUnit) is one. An
+// interface, so that this package, and a firmware with it, links no
+// compiler.
+type Compiled interface {
+	// Bytecodes returns the program's initialization and its cyclic part.
+	Bytecodes() (init, scan *object.Bytecode)
+	// RetainVariables returns the global slots of the retained variables,
+	// and their names and types as a layout, in declaration order.
+	RetainVariables() (slots []int, layout []string)
+}
+
+// ImageOf returns the image of a compiled PROGRAM.
+func ImageOf(prog Compiled) Image {
+	init, scan := prog.Bytecodes()
 	im := Image{
-		Init:    prog.InitBytecode,
-		Scan:    prog.CyclicBytecode,
-		Globals: max(vm.GlobalsNeeded(prog.InitBytecode), vm.GlobalsNeeded(prog.CyclicBytecode)),
+		Init:    init,
+		Scan:    scan,
+		Globals: max(vm.GlobalsNeeded(init), vm.GlobalsNeeded(scan)),
 	}
-	var layout []string
-	for _, v := range prog.Variables {
-		if v.Retain && !v.Constant && v.Global >= 0 {
-			im.RetainSlots = append(im.RetainSlots, v.Global)
-			layout = append(layout, v.Name, v.Type)
-		}
-	}
+	slots, layout := prog.RetainVariables()
+	im.RetainSlots = append(im.RetainSlots, slots...)
 	im.RetainLayout = Layout(layout...)
 	return im
 }
@@ -95,7 +101,7 @@ func EncodeImage(im Image) ([]byte, error) {
 		}
 		p = appendString(appendU32(p, uint32(i)), object.Builtins[i].Name)
 	}
-	for _, bc := range []*compiler.Bytecode{im.Init, im.Scan} {
+	for _, bc := range []*object.Bytecode{im.Init, im.Scan} {
 		p = appendString(p, string(bc.Instructions))
 		p = appendU32(p, uint32(len(bc.Constants)))
 		for _, c := range bc.Constants {
@@ -150,8 +156,8 @@ func DecodeImage(data []byte) (Image, error) {
 			return Image{}, ErrIncompatible
 		}
 	}
-	for _, bc := range []**compiler.Bytecode{&im.Init, &im.Scan} {
-		*bc = &compiler.Bytecode{Instructions: []byte(d.str())}
+	for _, bc := range []**object.Bytecode{&im.Init, &im.Scan} {
+		*bc = &object.Bytecode{Instructions: []byte(d.str())}
 		for k := d.u32(); k > 0 && !d.err; k-- {
 			(*bc).Constants = append((*bc).Constants, d.any())
 		}
@@ -258,7 +264,7 @@ func (d *decoder) any() object.Object {
 // builtinRefs returns the built-in function indexes bcs's instructions
 // read with OpGetBuiltin, those of compiled functions among the constants
 // too.
-func builtinRefs(bcs ...*compiler.Bytecode) ([]int, error) {
+func builtinRefs(bcs ...*object.Bytecode) ([]int, error) {
 	seen := map[int]bool{}
 	var refs []int
 	scan := func(ins []byte) error {
