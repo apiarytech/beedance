@@ -20,6 +20,7 @@ package transpiler
 // same way.
 
 import (
+	"strings"
 	"unicode"
 
 	"github.com/apiarytech/beedance/ast"
@@ -63,6 +64,14 @@ func goSafeName(name string) string {
 // renameForGo returns the program with every declared name that Go cannot
 // use renamed, with the uses of those names.
 func renameForGo(program *ast.Program) *ast.Program {
+	renamed, _ := renameForGoNames(program)
+	return renamed
+}
+
+// renameForGoNames is renameForGo, with the names it renamed somewhere in
+// the program (their IEC spelling).
+func renameForGoNames(program *ast.Program) (*ast.Program, map[string]bool) {
+	all := map[string]bool{}
 	declared := map[string]bool{}
 	for _, stmt := range program.Statements {
 		collectDeclaredNames(stmt, declared)
@@ -92,9 +101,21 @@ func renameForGo(program *ast.Program) *ast.Program {
 		if len(rename) == 0 {
 			continue
 		}
+		for name := range rename {
+			all[name] = true
+		}
 		program.Statements[i] = renameNames(stmt, rename)
 	}
-	return program
+	return program, all
+}
+
+// iecName returns the IEC name of a name as the program holds it once
+// renamed for Go: name_ back to name.
+func (t *Transpiler) iecName(name string) string {
+	if trimmed, ok := strings.CutSuffix(name, "_"); ok && t.goRenamed[trimmed] {
+		return trimmed
+	}
+	return name
 }
 
 // collectDeclaredNames adds the names stmt declares: POUs, types, methods,

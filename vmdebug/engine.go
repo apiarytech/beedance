@@ -132,7 +132,14 @@ type engine interface {
 // the syntax tree.
 func declVariables(decl *ast.ProgramDeclaration) (vars []Variable, located map[string]string) {
 	located = map[string]string{}
-	for _, group := range [][]*ast.VarDeclStatement{decl.VarInputs, decl.VarOutputs, decl.VarInOuts, decl.Vars} {
+	groups := [][]*ast.VarDeclStatement{decl.VarInputs, decl.VarOutputs, decl.VarInOuts, decl.Vars}
+	// Its VAR_EXTERNAL, as the VM lists them: the globals it uses.
+	for _, block := range decl.VarExternal {
+		if block != nil {
+			groups = append(groups, block.Vars)
+		}
+	}
+	for _, group := range groups {
 		for _, d := range group {
 			if d == nil || d.Name == nil {
 				continue

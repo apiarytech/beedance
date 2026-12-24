@@ -126,6 +126,8 @@ var standardFBPrimaryOutputs = map[string]struct {
 // Transpiler holds the state of the code generation process.
 type Transpiler struct {
 	w io.Writer
+	// goRenamed are the names renameForGo renamed (iecName).
+	goRenamed map[string]bool
 	// PreferOSCAT makes a name that both OSCAT BASIC (beebread) and royaljelly
 	// define, such as ROUND or CEIL, OSCAT's. It is royaljelly's otherwise.
 	PreferOSCAT bool
@@ -170,6 +172,7 @@ type Transpiler struct {
 	mainGenerated     bool                               // Flag to ensure main is only generated once
 	globalVars        map[string]bool                    // Set of global variable names
 	globalDecls       []*ast.VarDeclStatement            // The global variables' declarations
+	configGlobals     map[string]bool                    // Names of configurations' and resources' VAR_GLOBAL
 	typeInfo          map[string]ast.Node
 	currentSetter     *ast.PropertyDeclaration               // The current property setter being transpiled
 	isDereferencing   bool                                   // Flag to prevent double-dereferencing
@@ -209,6 +212,7 @@ func New(w io.Writer) *Transpiler {
 		tempVars:         make(map[string]bool),
 		inOutVars:        make(map[string]bool),
 		globalVars:       make(map[string]bool),
+		configGlobals:    make(map[string]bool),
 		varInfo:          make(map[string]*ast.TypeDeclaration),
 		typeInfo:         make(map[string]ast.Node),
 		currentSetter:    nil,
@@ -280,7 +284,7 @@ func (t *Transpiler) transpileNode(node ast.Node) error {
 		// Uses of a name spelled as it is declared; see name_case.go.
 		expandedAST = matchNameCase(expandedAST)
 		// Names Go cannot use, such as `go` or `len`; see go_names.go.
-		expandedAST = renameForGo(expandedAST)
+		expandedAST, t.goRenamed = renameForGoNames(expandedAST)
 		// Array bounds given by named constants; see const_bounds.go.
 		expandedAST = inlineConstantBounds(expandedAST)
 
@@ -460,6 +464,19 @@ func (t *Transpiler) buildGlobalVarInfo(program *ast.Program) {
 			for _, decl := range node.Vars {
 				t.globalVars[decl.Name.Value] = true
 				t.globalDecls = append(t.globalDecls, decl)
+			}
+		case *ast.ConfigurationDeclaration:
+			// Its globals and its resources' (globalDefined).
+			blocks := append([]*ast.GlobalVarDeclaration{}, node.GlobalVars...)
+			for _, res := range node.Resources {
+				blocks = append(blocks, res.GlobalVars...)
+			}
+			for _, block := range blocks {
+				for _, decl := range block.Vars {
+					if decl.Name != nil {
+						t.configGlobals[decl.Name.Value] = true
+					}
+				}
 			}
 		case *ast.ProgramDeclaration:
 			for _, globalBlock := range node.VarGlobal {
@@ -656,7 +673,7 @@ func (t *Transpiler) transpileProgram(prog *ast.ProgramDeclaration) error {
 	}
 
 	t.write("}\n\n")
-	t.transpileDebugVars(prog.Name.Value, "", prog.VarInputs, prog.VarOutputs, prog.Vars)
+	t.transpileProgramDebugVars(prog)
 
 	// --- 2. Generate the factory function for initialization ---
 	// A program a configuration connects, MAIN(k := g, out => cg), also gets
