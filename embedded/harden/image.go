@@ -54,9 +54,11 @@ type Compiled interface {
 func ImageOf(prog Compiled) Image {
 	init, scan := prog.Bytecodes()
 	im := Image{
-		Init:    init,
-		Scan:    scan,
-		Globals: max(vm.GlobalsNeeded(init), vm.GlobalsNeeded(scan)),
+		Init: init,
+		Scan: scan,
+		// At least one: a program of located (AT) variables alone, a lamp
+		// wired to a button, needs none, and an image of none is refused.
+		Globals: max(vm.GlobalsNeeded(init), vm.GlobalsNeeded(scan), 1),
 	}
 	slots, layout := prog.RetainVariables()
 	im.RetainSlots = append(im.RetainSlots, slots...)
@@ -224,10 +226,10 @@ func (d *decoder) any() object.Object {
 	case tagDate:
 		y, m, day := int(int32(d.u32())), time.Month(d.u8()), int(d.u8())
 		return &object.Date{Value: time.Date(y, m, day, 0, 0, 0, 0, time.UTC)}
-	case tagTimeOfDay:
-		return &object.TimeOfDay{Value: time.Unix(0, int64(d.u64())).UTC()}
-	case tagDateAndTime:
-		return &object.DateAndTime{Value: time.Unix(0, int64(d.u64())).UTC()}
+	case tagTimeOfDay, tagTimeOfDaySec:
+		return &object.TimeOfDay{Value: d.unix(tag).UTC()}
+	case tagDateAndTime, tagDateAndTimeSec:
+		return &object.DateAndTime{Value: d.unix(tag).UTC()}
 	case tagArray:
 		a := &object.Array{LowerBound: int64(d.u64())}
 		n := int(d.u32())

@@ -170,6 +170,27 @@ so with `"download": true`:
   `sil.Programmable`.
 - **`set`** sets inputs on a board in software (the emulated controllers;
   `sil.InputSetter`); hardware refuses it, its inputs are its pins.
+- **`trace`** runs an image it carries (`data`, base64, in one line: a
+  board's line may be short, 8 KB on beespace's firmware) for `scans`
+  scans, 1 to 1000, from its initialization, and replies with what each
+  scan left: `sum`, the CRC-32 of every variable, and `values`, those of
+  the `slots` (globals) and `addresses` asked for, left out when they are
+  the scan before's (`rig.ExpandTrace` fills them in). Its clock counts scans,
+  `interval_us` a scan, as a debugger's session does, so timers give the
+  same results on every engine and board; `set` holds the inputs before a
+  scan, by scan from 1, of the kind the address holds. `from` reports the
+  scans from that one on: a long trace comes in windows, each run from
+  the initialization again, so a board's reply stays small. It drives no pins;
+  the program the controller runs keeps its variables and waits, between
+  two of its scans, until the trace is done. A scan that fails is in the
+  error, the scans before it in `trace`. It is `harden.Trace` over the
+  wire: a golden suite compares a board's sums with a host's, scan for
+  scan.
+
+  ```
+  → {"op":"trace","data":"QkRJMQ...","scans":3,"interval_us":10000,"set":{"2":{"%IX0.0":true}},"addresses":["%QX0.1"]}
+  ← {"trace":[{"sum":…,"values":[false]},{"sum":…,"values":[true]},{"sum":…}]}
+  ```
 - Within a run (`begin` to `end`) the host has the pins and the program
   runs without them; `end` gives them back.
 

@@ -347,6 +347,29 @@ func TestRigClientGone(t *testing.T) {
 	}
 }
 
+// Request passes a line through, an error reply too.
+func TestRigRequest(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	go ServeRig(context.Background(), s, &tank{})
+	rig := NewRig(c)
+	got, err := rig.Request(context.Background(), []byte(`{"op":"nosuch"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), `"error"`) || strings.HasSuffix(string(got), "\n") {
+		t.Errorf("reply %q", got)
+	}
+	if err := rig.Begin(context.Background(), "T", VM, nil); err != nil {
+		t.Fatalf("a call after it: %v", err)
+	}
+	// In parts, a gap apart: the same.
+	rig.Part, rig.Gap = 3, time.Millisecond
+	if _, err := rig.Identify(context.Background()); err == nil || !strings.Contains(err.Error(), "identify") {
+		t.Errorf("identify in parts: %v", err)
+	}
+}
+
 func TestToObject(t *testing.T) {
 	for _, c := range []struct {
 		typ  string

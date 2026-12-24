@@ -11,8 +11,10 @@
 // Package rig is a controller on the rig protocol (doc/hil.md): a Board
 // of pins served as a hardware-in-the-loop rig, and, with a harden.PLC
 // beside it, a PLC that says who it is (identify), reports the program it
-// runs (status) and takes a new one while it runs (update.begin,
-// update.write, update.commit: PLC.BeginUpdate's sequence over the wire).
+// runs (status), takes a new one while it runs (update.begin,
+// update.write, update.commit: PLC.BeginUpdate's sequence over the wire),
+// and runs one a trace at a time, scan by scan, for a golden suite
+// (trace: harden.Trace over the wire).
 //
 // It is plain Go on the standard library, built the same for firmware
 // (TinyGo) and for a host: a firmware's serial loop feeds Handle a line at
@@ -29,12 +31,15 @@ package rig
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -163,10 +168,31 @@ type message struct {
 	// update.begin: the image's size; update.write: the part, base64.
 	Size int    `json:"size,omitempty"`
 	Data string `json:"data,omitempty"`
+	// trace's reply: what each scan left (traceRequest is its request).
+	Trace []TraceScan `json:"trace,omitempty"`
 	// Replies: identify's Identity, status's Status, or an error.
 	Identity *Identity `json:"identity,omitempty"`
 	Status   *Status   `json:"status,omitempty"`
 	Error    string    `json:"error,omitempty"`
+}
+
+// TraceScan is one scan of a trace's reply (harden.TraceScan): the sum
+// of every variable, and the values asked for, as JSON values (null for a
+// kind status does not report). Values is left out when they are the
+// scan before's: a board's reply stays small. Expand fills them in.
+type TraceScan struct {
+	Sum    uint32 `json:"sum"`
+	Values []any  `json:"values,omitempty"`
+}
+
+// ExpandTrace fills in the values a trace's reply left out, those of the
+// scan before.
+func ExpandTrace(t []TraceScan) {
+	for i := 1; i < len(t); i++ {
+		if t[i].Values == nil {
+			t[i].Values = t[i-1].Values
+		}
+	}
 }
 
 // plcState is what status reports of the PLC, copied between scans.
@@ -395,6 +421,24 @@ func (c *Controller) timeout() time.Duration {
 
 // handle answers one request.
 func (c *Controller) handle(line []byte) any {
+	// The op first: trace reads its image from the line itself, not a
+	// copy of it in a string, on a board whose heap is small.
+	var head struct {
+		Op string `json:"op"`
+	}
+	if err := json.Unmarshal(line, &head); err != nil {
+		return message{Error: "not a rig protocol request: " + err.Error()}
+	}
+	if _, ok := c.Ops[head.Op]; !ok && strings.EqualFold(head.Op, "trace") {
+		// A scan that failed is in the error, the scans before it in the
+		// trace.
+		tr, err := c.trace(line)
+		m := message{Trace: tr}
+		if err != nil {
+			m.Error = err.Error()
+		}
+		return m
+	}
 	var req message
 	if err := json.Unmarshal(line, &req); err != nil {
 		return message{Error: "not a rig protocol request: " + err.Error()}
@@ -631,6 +675,115 @@ func (c *Controller) OnScan(m *vm.VM) {
 	c.pump()
 }
 
+// traceRequest is trace's request: the image ("data", read from the line
+// by lineBase64), the scans to run and the first to report (from, 1 if
+// less), the clock's step a scan in microseconds, the inputs before each
+// scan (by scan from 1), and the globals and addresses whose values each
+// scan reports. A long trace comes in windows, from one scan to the next:
+// each runs from the initialization again.
+type traceRequest struct {
+	Scans      int                    `json:"scans"`
+	From       int                    `json:"from"`
+	IntervalUs int                    `json:"interval_us"`
+	Set        map[int]map[string]any `json:"set"`
+	Slots      []int                  `json:"slots"`
+	Addresses  []string               `json:"addresses"`
+}
+
+// lineBase64 decodes the base64 string of a request's field from the line
+// itself: the field's text is not copied into a string first.
+func lineBase64(line []byte, field string) ([]byte, error) {
+	key := []byte(`"` + field + `":"`)
+	i := bytes.Index(line, key)
+	if i < 0 {
+		return nil, fmt.Errorf("no %s", field)
+	}
+	text := line[i+len(key):]
+	end := bytes.IndexByte(text, '"')
+	if end < 0 || bytes.IndexByte(text[:end], '\\') >= 0 {
+		return nil, fmt.Errorf("%s is not plain base64", field)
+	}
+	text = text[:end]
+	out := make([]byte, base64.StdEncoding.DecodedLen(len(text)))
+	n, err := base64.StdEncoding.Decode(out, text)
+	return out[:n], err
+}
+
+// ErrTraceUpdating is trace's error while a download is under way.
+var ErrTraceUpdating = errors.New("rig: a download is under way: trace after it")
+
+// trace runs the image a request carries for its scans, from its
+// initialization, on a clock that counts scans (harden.Trace), and says
+// what each scan left. It drives no pins, and the program the controller
+// runs keeps its variables: its scans wait while the trace runs, between
+// two of them.
+func (c *Controller) trace(line []byte) ([]TraceScan, error) {
+	var req traceRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		return nil, err
+	}
+	data, err := lineBase64(line, "data")
+	if err != nil {
+		return nil, err
+	}
+	im, err := harden.DecodeImage(data)
+	if err != nil {
+		return nil, err
+	}
+	// A board's heap is small: the garbage of the requests before goes
+	// before the trace makes its VMs.
+	runtime.GC()
+	o := harden.TraceOptions{
+		Scans:     req.Scans,
+		Interval:  time.Duration(req.IntervalUs) * time.Microsecond,
+		Inputs:    req.Set,
+		Slots:     req.Slots,
+		Addresses: req.Addresses,
+	}
+	data = nil
+	if req.From < 1 {
+		req.From = 1
+	}
+	var out []TraceScan
+	var last []any
+	scan := 0
+	o.OnScan = func(s harden.TraceScan) {
+		if scan++; scan < req.From {
+			return
+		}
+		vals := make([]any, len(s.Values))
+		same := last != nil
+		for i, v := range s.Values {
+			vals[i] = plain(v)
+			if same && vals[i] != last[i] {
+				same = false
+			}
+		}
+		t := TraceScan{Sum: s.Sum}
+		if !same {
+			t.Values, last = vals, vals
+		}
+		out = append(out, t)
+	}
+	run := func() error {
+		_, e := harden.Trace(im, o)
+		return e
+	}
+	if c.PLC != nil {
+		c.mu.Lock()
+		busy := c.updating || c.pending
+		c.mu.Unlock()
+		if busy {
+			return nil, ErrTraceUpdating
+		}
+		o.VMOptions, o.Every = c.PLC.VMOptions, c.PLC.Watchdog
+		err = c.do(run)
+	} else {
+		err = run()
+	}
+	return out, err
+}
+
 // begin starts a test's run: the host drives the pins until end.
 func (c *Controller) begin(points []Point) error {
 	c.mu.Lock()
@@ -733,6 +886,20 @@ func analog(v object.Object, n int) object.Object {
 	return nil
 }
 
+// jsonReal is f as a JSON value: JSON has no NaN or infinity, so they are the
+// strings "NaN", "+Inf" and "-Inf".
+func jsonReal(f float64) any {
+	switch {
+	case math.IsNaN(f):
+		return "NaN"
+	case math.IsInf(f, 1):
+		return "+Inf"
+	case math.IsInf(f, -1):
+		return "-Inf"
+	}
+	return f
+}
+
 // plain returns v as a JSON value; nil for a kind status does not report.
 func plain(v object.Object) any {
 	switch x := v.(type) {
@@ -763,9 +930,9 @@ func plain(v object.Object) any {
 	case *object.LWord:
 		return x.Value
 	case *object.Real:
-		return x.Value
+		return jsonReal(x.Value)
 	case *object.LReal:
-		return x.Value
+		return jsonReal(x.Value)
 	case *object.String:
 		return x.Value
 	case *object.Time:

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -342,5 +343,68 @@ func TestFirmwareOps(t *testing.T) {
 	call(t, c, `{"op":"status"}`, &rep)
 	if l, _ := rep.Status.Licence.(map[string]any); l["licensed"] != true {
 		t.Fatalf("status %+v", rep.Status)
+	}
+}
+
+func TestTrace(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true,"%%IW0":7}},"addresses":["%%QX0.1","%%IW0"]}`, img)
+	var alone, running message
+	// A board with no program, and one whose program runs: the same trace.
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:02")
+	call(t, New(board, nil), req, &alone)
+	c, _ := newController(t)
+	until(t, c, "scans", func(s Status) bool { return s.Scans > 2 })
+	call(t, c, req, &running)
+	if len(alone.Trace) != 4 || len(running.Trace) != 4 {
+		t.Fatalf("traces of %d and %d scans", len(alone.Trace), len(running.Trace))
+	}
+	// A scan's values are left out when they are the scan before's.
+	if alone.Trace[2].Values != nil || alone.Trace[1].Values == nil {
+		t.Errorf("values sent: %+v", alone.Trace)
+	}
+	ExpandTrace(alone.Trace)
+	ExpandTrace(running.Trace)
+	for i := range alone.Trace {
+		a, r := alone.Trace[i], running.Trace[i]
+		if a.Sum != r.Sum || fmt.Sprint(a.Values) != fmt.Sprint(r.Values) {
+			t.Errorf("scan %d: %+v and %+v", i+1, a, r)
+		}
+		want := "[false 0]"
+		if i >= 1 {
+			want = "[true 7]"
+		}
+		if got := fmt.Sprint(a.Values); got != want {
+			t.Errorf("scan %d: %s, want %s", i+1, got, want)
+		}
+	}
+	// A window: scans 3 and 4 alone, the same as the whole trace's.
+	var window message
+	call(t, c, strings.Replace(req, `"scans":4`, `"scans":4,"from":3`, 1), &window)
+	ExpandTrace(window.Trace)
+	if len(window.Trace) != 2 || window.Trace[0].Sum != alone.Trace[2].Sum || fmt.Sprint(window.Trace[1].Values) != fmt.Sprint(alone.Trace[3].Values) {
+		t.Errorf("the window: %+v", window.Trace)
+	}
+	// The program it runs still counts: its variables were not the trace's.
+	until(t, c, "more scans", func(s Status) bool { return s.Scans > 10 })
+	fails(t, c, `{"op":"trace","data":"AAAA","scans":1}`, "not a sound program image")
+	fails(t, c, fmt.Sprintf(`{"op":"trace","data":%q,"scans":0}`, img), "1 to 1000 scans")
+	fails(t, c, fmt.Sprintf(`{"op":"trace","data":%q,"scans":3,"set":{"2":{"%%IX0.0":5}}}`, img), "scan 2: %IX0.0")
+}
+
+// JSON has no NaN or infinity: a status or trace with one still encodes.
+func TestPlainNonFinite(t *testing.T) {
+	for _, c := range []struct {
+		v    object.Object
+		want any
+	}{
+		{&object.LReal{Value: math.Inf(1)}, "+Inf"},
+		{&object.Real{Value: math.Inf(-1)}, "-Inf"},
+		{&object.LReal{Value: math.NaN()}, "NaN"},
+		{&object.Real{Value: 1.5}, 1.5},
+	} {
+		if got := plain(c.v); got != c.want {
+			t.Errorf("%s: %v, want %v", c.v.Inspect(), got, c.want)
+		}
 	}
 }
