@@ -36,6 +36,10 @@ type TraceOptions struct {
 	// BOOL or a number, given the kind of the value the address holds (as
 	// a board's pins are).
 	Inputs map[int]map[string]any
+	// InputsOf, if not nil, gives a scan's inputs instead of Inputs: a
+	// board builds each scan's when it comes, not every scan's at once.
+	// Trace does not keep what it returns past the scan.
+	InputsOf func(scan int) map[string]any
 	// Slots and Addresses are the globals and located variables whose
 	// values each scan reports, in this order.
 	Slots     []int
@@ -100,7 +104,11 @@ func Trace(im Image, o TraceOptions) ([]TraceScan, error) {
 	var buf []byte
 	var values []object.Object
 	for scan = 1; scan <= o.Scans; scan++ {
-		if err := setInputs(scanVM.IO(), o.Inputs[scan]); err != nil {
+		in := o.Inputs[scan]
+		if o.InputsOf != nil {
+			in = o.InputsOf(scan)
+		}
+		if err := setInputs(scanVM.IO(), in); err != nil {
 			return out, fmt.Errorf("scan %d: %w", scan, err)
 		}
 		scanVM.Reset()
