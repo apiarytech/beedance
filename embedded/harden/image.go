@@ -267,7 +267,8 @@ func (d *decoder) any() object.Object {
 			d.err = true
 			return vm.Null
 		}
-		fn.Instructions = append([]byte(nil), d.next(n)...)
+		fn.Instructions = make([]byte, n)
+		copy(fn.Instructions, d.next(n))
 		return fn
 	}
 	d.err = true
