@@ -185,7 +185,11 @@ so with `"download": true`:
   two of its scans, until the trace is done. A scan that fails is in the
   error, the scans before it in `trace`. It is `harden.Trace` over the
   wire: a golden suite compares a board's sums with a host's, scan for
-  scan.
+  scan. An image too long for one line goes as a download that is not
+  committed: `update.begin` and `update.write`, then traces with
+  `"staged":true` in place of `data` (`harden.PLC.StagedImage`), then
+  `update.abort`. A staged trace runs while that download is open; a
+  trace with `data` waits for it to end.
 
   ```
   → {"op":"trace","data":"QkRJMQ...","scans":3,"interval_us":10000,"set":{"2":{"%IX0.0":true}},"addresses":["%QX0.1"]}
@@ -212,6 +216,13 @@ for {
     conn.Close()
 }
 ```
+
+A bridge is `sil.ServeRig` around a `sil.Rig`, a connection to a board
+(`sil.OpenRig`). A request `sil.ServeRig` has no case for goes to the
+board as it came, and the board's reply comes back as it came, an error
+too, when its `sil.IO` is a `sil.Requester`, as `sil.Rig` is: a
+firmware's own ops reach the board through a bridge that does not know
+them. Any other `sil.IO` refuses such a request with `unknown op`.
 
 ## From Go
 

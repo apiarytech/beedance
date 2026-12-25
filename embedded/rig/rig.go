@@ -709,6 +709,10 @@ type traceRequest struct {
 	Set        map[int]map[string]any `json:"set"`
 	Slots      []int                  `json:"slots"`
 	Addresses  []string               `json:"addresses"`
+	// Staged traces the update written by update.begin and update.write,
+	// not committed, in place of data: an image too long for one line.
+	// The update stays as it was; update.abort ends it.
+	Staged bool `json:"staged"`
 	// inputs are Set as parseTraceRequest reads it: a list, not a map a
 	// scan, which is most of a lesson's request on a board's heap.
 	inputs []traceInput
@@ -811,17 +815,31 @@ func (c *Controller) trace(line []byte) rawReply {
 	if err != nil {
 		return end(err)
 	}
-	// The image is decoded into ReplyBuffer past the reply's start: it is
-	// done with, decoded into objects, before the reply reaches it.
-	var into []byte
-	if c.ReplyBuffer != nil && cap(c.ReplyBuffer) > traceReplyStart {
-		into = c.ReplyBuffer[traceReplyStart:cap(c.ReplyBuffer)]
+	var data []byte
+	var im harden.Image
+	if req.Staged {
+		// Decoded on the PLC's goroutine: the image may be in the
+		// buffer a reload reads the program into (harden.PLC.ImageBuffer).
+		err = c.do(func() error {
+			d, e := c.PLC.StagedImage()
+			if e == nil {
+				im, e = harden.DecodeImage(d)
+			}
+			return e
+		})
+	} else {
+		// The image is decoded into ReplyBuffer past the reply's start:
+		// it is done with, decoded into objects, before the reply
+		// reaches it.
+		var into []byte
+		if c.ReplyBuffer != nil && cap(c.ReplyBuffer) > traceReplyStart {
+			into = c.ReplyBuffer[traceReplyStart:cap(c.ReplyBuffer)]
+		}
+		data, err = lineBase64Into(into, line, "data")
+		if err == nil {
+			im, err = harden.DecodeImage(data)
+		}
 	}
-	data, err := lineBase64Into(into, line, "data")
-	if err != nil {
-		return end(err)
-	}
-	im, err := harden.DecodeImage(data)
 	if err != nil {
 		return end(err)
 	}
@@ -879,8 +897,10 @@ func (c *Controller) trace(line []byte) rawReply {
 		return e
 	}
 	if c.PLC != nil {
+		// A staged trace is of the update being written, so it runs while
+		// one is; any trace waits for a committed one to start.
 		c.mu.Lock()
-		busy := c.updating || c.pending
+		busy := c.pending || c.updating && !req.Staged
 		c.mu.Unlock()
 		if busy {
 			return end(ErrTraceUpdating)

@@ -401,3 +401,20 @@ func (p *PLC) CommitUpdate() error {
 
 // AbortUpdate ends an update. What was written is never run.
 func (p *PLC) AbortUpdate() { p.upd = nil }
+
+// StagedImage returns the image of the update being written, once all of
+// it is, from its slot: to look at it, as a trace does, before
+// CommitUpdate or AbortUpdate. It is an image too long to send in one
+// request, sent in parts. It changes nothing. With an ImageBuffer it is
+// read into the buffer the PLC reads its program into: valid until the
+// PLC reads one again, on its own goroutine.
+func (p *PLC) StagedImage() ([]byte, error) {
+	u := p.upd
+	if u == nil {
+		return nil, ErrNoUpdate
+	}
+	if u.written != u.size {
+		return nil, ErrUpdateSize
+	}
+	return p.readImage(u.slot)
+}
