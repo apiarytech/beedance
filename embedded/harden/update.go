@@ -11,6 +11,7 @@
 package harden
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -32,6 +33,21 @@ type ImageStore interface {
 	// costs at most one erase.
 	WriteImage(i, off int, p []byte) error
 }
+
+// ImageReaderAt is an ImageStore that also reads part of a slot. A PLC
+// whose store is one checks a slot in short reads instead of copying its
+// whole image to RAM: at boot, at a commit and at each mark. Only the
+// image that runs is copied, to decode it.
+type ImageReaderAt interface {
+	ImageStore
+	// ReadImageAt reads len(p) bytes of slot i from off. Flash not written
+	// since the slot was started over reads as 0xFF.
+	ReadImageAt(i int, p []byte, off int) error
+}
+
+// readChunk is how much of a slot readSlot reads at a time from an
+// ImageReaderAt.
+const readChunk = 256
 
 // MemImageStore is an ImageStore in memory, for tests.
 type MemImageStore struct {
@@ -73,38 +89,82 @@ const (
 // slot is what a slot of Images holds.
 type slot struct {
 	i       int
-	data    []byte
 	n       int // length of the image
 	seq     uint32
 	started bool
 	kept    bool
 }
 
-func trailerCRC(data []byte, n int, seq, golden uint32) uint32 {
-	return crc32.ChecksumIEEE(appendU32(appendU32(append([]byte(nil), data[n-4:n]...), seq), golden))
+// trailerCRC is the trailer's CRC, over the image's own CRC (its last
+// four bytes), the sequence number and the golden image's checksum.
+func trailerCRC(imageCRC []byte, seq, golden uint32) uint32 {
+	return crc32.ChecksumIEEE(appendU32(appendU32(append([]byte(nil), imageCRC...), seq), golden))
 }
 
 // readSlot reads slot i; ok when it holds an image committed under this
 // firmware's golden image. Firmware flashed anew, with another golden
 // image, so runs its own program, not one sent to the firmware before.
 func (p *PLC) readSlot(i int) (s slot, ok bool) {
+	if r, at := p.Images.(ImageReaderAt); at {
+		return p.readSlotAt(r, i)
+	}
 	data, err := p.Images.ReadImage(i)
 	if err != nil {
 		return slot{}, false
 	}
 	n := imageLen(data)
-	if n == 0 || len(data) < n+trailerSize {
+	if n == 0 {
+		return slot{}, false
+	}
+	return p.checkSlot(i, n, data[n-4:n], data[n:min(len(data), n+trailerSize+8)])
+}
+
+// readSlotAt is readSlot on an ImageReaderAt: the image's CRC is worked
+// out readChunk bytes at a time, and nothing as long as the image stays
+// in RAM.
+func (p *PLC) readSlotAt(r ImageReaderAt, i int) (slot, bool) {
+	size := r.ImageSize()
+	buf := make([]byte, readChunk)
+	if size < 12 || r.ReadImageAt(i, buf[:8], 0) != nil || !bytes.Equal(buf[:4], imageMagic[:]) {
+		return slot{}, false
+	}
+	body := binary.LittleEndian.Uint32(buf[4:8])
+	if uint64(body) > uint64(size-12) {
+		return slot{}, false
+	}
+	n := 8 + int(body) + 4
+	crc := crc32.Update(0, crc32.IEEETable, buf[:8])
+	for off := 8; off < n-4; {
+		k := min(readChunk, n-4-off)
+		if r.ReadImageAt(i, buf[:k], off) != nil {
+			return slot{}, false
+		}
+		crc = crc32.Update(crc, crc32.IEEETable, buf[:k])
+		off += k
+	}
+	tail := buf[:min(4+trailerSize+8, size-(n-4))]
+	if r.ReadImageAt(i, tail, n-4) != nil || binary.LittleEndian.Uint32(tail) != crc {
+		return slot{}, false
+	}
+	return p.checkSlot(i, n, tail[:4], tail[4:])
+}
+
+// checkSlot checks what follows slot i's sound image of n bytes, whose
+// own CRC is imageCRC: after is the trailer, then the marks as far as
+// they were read.
+func (p *PLC) checkSlot(i, n int, imageCRC, after []byte) (slot, bool) {
+	if len(after) < trailerSize {
 		return slot{}, false
 	}
 	le := binary.LittleEndian
-	s = slot{i: i, data: data[:n], n: n, seq: le.Uint32(data[n:])}
-	golden := le.Uint32(data[n+4:])
-	if golden != p.GoldenChecksum || le.Uint32(data[n+8:]) != trailerCRC(data, n, s.seq, golden) {
+	s := slot{i: i, n: n, seq: le.Uint32(after)}
+	golden := le.Uint32(after[4:])
+	if golden != p.GoldenChecksum || le.Uint32(after[8:]) != trailerCRC(imageCRC, s.seq, golden) {
 		return slot{}, false
 	}
-	mark := func(off int, m uint32) bool { return len(data) >= off+4 && le.Uint32(data[off:]) == m }
-	s.started = mark(n+trailerSize, markStarted)
-	s.kept = mark(n+trailerSize+4, markKept)
+	mark := func(off int, m uint32) bool { return len(after) >= off+4 && le.Uint32(after[off:]) == m }
+	s.started = mark(trailerSize, markStarted)
+	s.kept = mark(trailerSize+4, markKept)
 	return s, true
 }
 
@@ -152,7 +212,11 @@ func (p *PLC) boot() {
 			p.clear(s.i)
 			continue
 		}
-		im, err := DecodeImage(s.data)
+		data, err := p.Images.ReadImage(s.i)
+		if err != nil {
+			continue
+		}
+		im, err := DecodeImage(data)
 		if err != nil {
 			p.clear(s.i)
 			continue
@@ -294,7 +358,7 @@ func (p *PLC) CommitUpdate() error {
 		}
 	}
 	seq++
-	trailer := appendU32(appendU32(appendU32(nil, seq), p.GoldenChecksum), trailerCRC(data, u.size, seq, p.GoldenChecksum))
+	trailer := appendU32(appendU32(appendU32(nil, seq), p.GoldenChecksum), trailerCRC(data[u.size-4:u.size], seq, p.GoldenChecksum))
 	if err := p.Images.WriteImage(u.slot, u.size, trailer); err != nil {
 		return err
 	}

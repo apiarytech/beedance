@@ -233,6 +233,13 @@ A rollback clears the slot, so the program before it runs: the other
 slot's, or the golden image. `RETAIN` variables are not saved during a
 trial, so a program rolled back to finds its own.
 
+A store that is also a `harden.ImageReaderAt` (`ReadImageAt(slot, p,
+off)`) lets the PLC check a slot's CRC, trailer and marks in reads of 256
+bytes. Then only the image that runs is copied to RAM, to decode it: at
+boot the other slot costs nothing, and a commit reads its slot once. A
+store without it copies each slot it checks, which on a board with little
+RAM can leave a slot's worth of the heap held after boot.
+
 A write to flash stops the chip for the length of an erase, tens of
 milliseconds, as code runs from the same flash. So:
 
