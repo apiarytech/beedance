@@ -90,6 +90,7 @@ type options struct {
 	globalsSize int
 	stackSize   int
 	maxFrames   int
+	stackBuf    *[]object.Object
 }
 
 // WithStackSize sets the VM's operand stack to n slots instead of
@@ -98,6 +99,16 @@ type options struct {
 // of the 8 or 16 KB the default takes. n must be positive.
 func WithStackSize(n int) Option {
 	return func(o *options) { o.stackSize = n }
+}
+
+// WithStackBuffer makes the VM's operand stack *buf, cleared, when it
+// holds the stack size, or else a new stack it leaves in *buf. VMs made one
+// after the other on one buffer share one allocation: on a
+// microcontroller's small heap, fragmented by a long run, a stack's few KB
+// in one piece may be there the first time and not the next. Only one VM
+// may run on a buffer at a time.
+func WithStackBuffer(buf *[]object.Object) Option {
+	return func(o *options) { o.stackBuf = buf }
 }
 
 // WithMaxFrames sets the VM's call depth to n frames instead of MaxFrames;
@@ -213,9 +224,22 @@ func newVM(bytecode *object.Bytecode, builtins []*object.Builtin, globals []obje
 	frames := make([]*Frame, max(o.maxFrames, 1))
 	frames[0] = mainFrame
 
+	n := max(o.stackSize, 1)
+	var stack []object.Object
+	switch {
+	case o.stackBuf == nil:
+		stack = make([]object.Object, n)
+	case cap(*o.stackBuf) >= n:
+		stack = (*o.stackBuf)[:n]
+		clear(stack)
+	default:
+		stack = make([]object.Object, n)
+		*o.stackBuf = stack
+	}
+
 	return &VM{
 		constants:   bytecode.Constants,
-		stack:       make([]object.Object, max(o.stackSize, 1)),
+		stack:       stack,
 		sp:          0,
 		globals:     globals,
 		frames:      frames,
