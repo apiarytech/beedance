@@ -260,6 +260,13 @@ type Controller struct {
 	plc     plcState
 	fault   error
 	stopped error
+	// traceStack is the operand stack every trace's VMs run on, made by
+	// the first: a board's heap, fragmented by the PLC and the traces
+	// before, may have no free piece a stack's size (2 KB on the classic
+	// ESP32) for a new one. traceMu keeps one trace on it at a time.
+	traceMu    sync.Mutex
+	traceStack []object.Object
+
 	inputs  map[string]any
 	outputs map[string]any
 	sum     uint32              // the checksum of the image sumOf, for status
@@ -837,6 +844,9 @@ func (c *Controller) trace(line []byte) rawReply {
 		out = append(out, '}')
 	}
 	run := func() error {
+		c.traceMu.Lock()
+		defer c.traceMu.Unlock()
+		o.VMOptions = append(o.VMOptions[:len(o.VMOptions):len(o.VMOptions)], vm.WithStackBuffer(&c.traceStack))
 		_, e := harden.Trace(im, o)
 		return e
 	}

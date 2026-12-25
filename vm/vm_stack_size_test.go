@@ -67,3 +67,36 @@ func TestNewWithGlobalsStoreOptions(t *testing.T) {
 		t.Errorf("defaults: stack %d, frames %d", len(machine.stack), len(machine.frames))
 	}
 }
+
+// VMs made one after the other on a stack buffer run on one stack, made by
+// the first; a buffer smaller than the stack is replaced.
+func TestWithStackBuffer(t *testing.T) {
+	bytecode := compileForTest(t, `
+	FUNCTION down : INT
+		VAR_INPUT n : INT; END_VAR
+		IF n <= 0 THEN down := 0; ELSE down := down(n - 1) + 1; END_IF;
+	END_FUNCTION;
+	down(10);`)
+	buf := make([]object.Object, 8)
+	var first *object.Object
+	for i := range 3 {
+		machine := New(bytecode, WithStackSize(64), WithMaxFrames(16), WithStackBuffer(&buf))
+		if len(buf) != 64 {
+			t.Fatalf("VM %d: buffer of %d slots, want 64", i, len(buf))
+		}
+		if i == 0 {
+			first = &buf[0]
+		} else if &buf[0] != first {
+			t.Fatalf("VM %d: a new stack", i)
+		}
+		if buf[0] != nil {
+			t.Fatalf("VM %d: the stack was not cleared", i)
+		}
+		if err := machine.Run(); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, ok := object.GetIntegerObjectValue(machine.LastPoppedStackElem()); !ok || got != 10 {
+			t.Fatalf("VM %d: down(10) = %s", i, machine.LastPoppedStackElem().Inspect())
+		}
+	}
+}

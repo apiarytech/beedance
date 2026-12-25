@@ -562,3 +562,28 @@ func TestParseTraceRequestIsJSON(t *testing.T) {
 		}
 	}
 }
+
+// Every trace runs on the controller's one stack, made by the first, and
+// traces alike.
+func TestTraceReusesStack(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img)
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:03")
+	c := New(board, nil)
+	var first message
+	call(t, c, req, &first)
+	if len(c.traceStack) == 0 {
+		t.Fatal("no stack kept")
+	}
+	stack := &c.traceStack[0]
+	for i := range 3 {
+		var again message
+		call(t, c, req, &again)
+		if &c.traceStack[0] != stack {
+			t.Fatalf("trace %d: a new stack", i+2)
+		}
+		if fmt.Sprint(again.Trace) != fmt.Sprint(first.Trace) {
+			t.Fatalf("trace %d: %+v, want %+v", i+2, again.Trace, first.Trace)
+		}
+	}
+}
