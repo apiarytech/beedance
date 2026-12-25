@@ -240,6 +240,18 @@ type Controller struct {
 	Ops map[string]func(req []byte) (any, error)
 	// LicenceStatus, if not nil, is what status reports as licence.
 	LicenceStatus func() any
+	// ReplyBuffer, if not nil, is where a trace builds its reply, valid
+	// until the next request: a firmware that writes each reply before it
+	// reads the next request makes it once, at boot, so that a trace's
+	// reply never asks a fragmented heap for a new piece as it grows. A
+	// longer reply grows it, and the longer buffer is kept.
+	ReplyBuffer []byte
+	// ClearStack is the bytes of stack a trace clears when it is done, on
+	// the PLC's goroutine that ran it and on the host's that decoded its
+	// image (harden.ClearStack): under TinyGo, words left there kept a
+	// trace's image, VMs and values on the heap until the next trace. 0
+	// clears none; it must leave room on both goroutines' stacks.
+	ClearStack int
 
 	mu       sync.Mutex
 	running  bool // a test's run: the host drives the pins
@@ -716,6 +728,12 @@ type traceInput struct {
 // lineBase64 decodes the base64 string of a request's field from the line
 // itself: the field's text is not copied into a string first.
 func lineBase64(line []byte, field string) ([]byte, error) {
+	return lineBase64Into(nil, line, field)
+}
+
+// lineBase64Into is lineBase64 decoding into dst when it holds the bytes,
+// else into a slice of its own.
+func lineBase64Into(dst []byte, line []byte, field string) ([]byte, error) {
 	key := []byte(`"` + field + `":"`)
 	i := bytes.Index(line, key)
 	if i < 0 {
@@ -727,8 +745,12 @@ func lineBase64(line []byte, field string) ([]byte, error) {
 		return nil, fmt.Errorf("%s is not plain base64", field)
 	}
 	text = text[:end]
-	out := make([]byte, base64.StdEncoding.DecodedLen(len(text)))
-	n, err := base64.StdEncoding.Decode(out, text)
+	n := base64.StdEncoding.DecodedLen(len(text))
+	out := dst[:0]
+	if cap(dst) < n {
+		out = make([]byte, n)
+	}
+	n, err := base64.StdEncoding.Decode(out[:n], text)
 	return out[:n], err
 }
 
@@ -759,8 +781,16 @@ var ErrTraceUpdating = errors.New("rig: a download is under way: trace after it"
 // as each scan ends. It drives no pins, and the program the controller
 // runs keeps its variables: its scans wait while the trace runs, between
 // two of them.
+// traceReplyStart is the bytes of ReplyBuffer a trace's reply has written
+// when it decodes the image into the rest.
+const traceReplyStart = 16
+
 func (c *Controller) trace(line []byte) rawReply {
-	out := append(make([]byte, 0, 512), `{"trace":[`...)
+	out := make([]byte, 0, 512)
+	if c.ReplyBuffer != nil {
+		out = c.ReplyBuffer[:0]
+	}
+	out = append(out, `{"trace":[`...)
 	n := 0
 	end := func(err error) rawReply {
 		if n == 0 {
@@ -775,26 +805,41 @@ func (c *Controller) trace(line []byte) rawReply {
 			out = append(out, `"error":`...)
 			out = appendJSONString(out, err.Error())
 		}
-		return rawReply(append(out, '}'))
+		out = append(out, '}')
+		if c.ReplyBuffer != nil {
+			c.ReplyBuffer = out[:0]
+		}
+		return rawReply(out)
 	}
 	req, err := parseTraceRequest(line)
 	if err != nil {
 		return end(err)
 	}
 	var data []byte
+	var im harden.Image
 	if req.Staged {
+		// Decoded on the PLC's goroutine: the image may be in the
+		// buffer a reload reads the program into (harden.PLC.ImageBuffer).
 		err = c.do(func() error {
-			var e error
-			data, e = c.PLC.StagedImage()
+			d, e := c.PLC.StagedImage()
+			if e == nil {
+				im, e = harden.DecodeImage(d)
+			}
 			return e
 		})
 	} else {
-		data, err = lineBase64(line, "data")
+		// The image is decoded into ReplyBuffer past the reply's start:
+		// it is done with, decoded into objects, before the reply
+		// reaches it.
+		var into []byte
+		if c.ReplyBuffer != nil && cap(c.ReplyBuffer) > traceReplyStart {
+			into = c.ReplyBuffer[traceReplyStart:cap(c.ReplyBuffer)]
+		}
+		data, err = lineBase64Into(into, line, "data")
+		if err == nil {
+			im, err = harden.DecodeImage(data)
+		}
 	}
-	if err != nil {
-		return end(err)
-	}
-	im, err := harden.DecodeImage(data)
 	if err != nil {
 		return end(err)
 	}
@@ -848,6 +893,7 @@ func (c *Controller) trace(line []byte) rawReply {
 		defer c.traceMu.Unlock()
 		o.VMOptions = append(o.VMOptions[:len(o.VMOptions):len(o.VMOptions)], vm.WithStackBuffer(&c.traceStack))
 		_, e := harden.Trace(im, o)
+		harden.ClearStack(c.ClearStack)
 		return e
 	}
 	if c.PLC != nil {
@@ -869,6 +915,7 @@ func (c *Controller) trace(line []byte) rawReply {
 	// keep the image and the inputs on a board's heap.
 	im, o, req = harden.Image{}, harden.TraceOptions{}, traceRequest{}
 	vals, last = nil, nil
+	harden.ClearStack(c.ClearStack)
 	return end(err)
 }
 

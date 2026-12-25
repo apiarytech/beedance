@@ -233,6 +233,29 @@ A rollback clears the slot, so the program before it runs: the other
 slot's, or the golden image. `RETAIN` variables are not saved during a
 trial, so a program rolled back to finds its own.
 
+A store that is also a `harden.ImageReaderAt` (`ReadImageAt(slot, p,
+off)`) lets the PLC check a slot's CRC, trailer and marks in reads of 256
+bytes. The image to decode is read into one buffer, made at boot
+(`PLC.ImageBuffer` bytes) and reused at every commit and reload. A
+board's heap is not compacted: after hours of scans it may have tens of
+KB free and no free piece a program's size. So the pieces a commit needs
+are kept from the start: the image buffer, and one operand stack for the
+PLC's VMs (`vm.WithStackBuffer`), as the rig keeps one for its traces.
+Set `ImageBuffer` to the largest program the board takes; a longer one
+gets a buffer of its own size, kept in turn. Left at 0, the image is
+what `ReadImage` gives: on a chip whose flash is in the address space
+(the RP2040), the flash itself, with no copy.
+
+The rig's traces keep two pieces too: `Controller.ReplyBuffer`, which a
+trace builds its reply in and decodes its image into, and the VMs'
+operand stack. TinyGo's collector takes every word on a stack for a
+pointer, including words a returned call left there: on the classic
+ESP32 they kept a finished trace's image, VMs and values (11 KB) on the
+heap until the next one. `Controller.ClearStack` is the bytes of stack a
+trace zeroes when it is done (`harden.ClearStack`), on both goroutines it
+used; the firmware sets it, as it knows its stacks' size (8 KB on the
+ESP32 and the Pico).
+
 A write to flash stops the chip for the length of an erase, tens of
 milliseconds, as code runs from the same flash. So:
 

@@ -587,3 +587,111 @@ func TestTraceReusesStack(t *testing.T) {
 		}
 	}
 }
+
+// With a ReplyBuffer, a trace decodes its image and builds its reply in
+// it, and the reply is the one a controller without one gives.
+func TestTraceReplyBuffer(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := []byte(fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img))
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:04")
+	want := string(New(board, nil).Handle(req))
+	c := New(board, nil)
+	c.ReplyBuffer = make([]byte, 0, 4096)
+	start := &c.ReplyBuffer[:1][0]
+	for i := range 3 {
+		got := c.Handle(req)
+		if string(got) != want {
+			t.Fatalf("trace %d: %s, want %s", i+1, got, want)
+		}
+		if &got[0] != start {
+			t.Fatalf("trace %d: the reply is not in the buffer", i+1)
+		}
+	}
+	// A buffer too short for the image (decoded into it past the reply's
+	// start) or the reply grows, and gives the same reply.
+	c.ReplyBuffer = make([]byte, 0, 32)
+	for i := range 2 {
+		if got := c.Handle(req); string(got) != want {
+			t.Fatalf("short buffer, trace %d: %s, want %s", i+1, got, want)
+		}
+	}
+}
+
+// A trace that clears the stack when done gives the same reply (on the
+// host harden.ClearStack does nothing; under TinyGo it zeroes the stack).
+func TestTraceClearStack(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := []byte(fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img))
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:05")
+	want := string(New(board, nil).Handle(req))
+	c := New(board, nil)
+	c.ClearStack = 4 << 10
+	for i := range 2 {
+		if got := c.Handle(req); string(got) != want {
+			t.Fatalf("trace %d: %s, want %s", i+1, got, want)
+		}
+	}
+}
+
+// atImages is a MemImageStore that is also a harden.ImageReaderAt, and
+// counts the whole slots read.
+type atImages struct {
+	*harden.MemImageStore
+	whole int
+}
+
+func (a *atImages) ReadImage(i int) ([]byte, error) {
+	a.whole++
+	return a.MemImageStore.ReadImage(i)
+}
+
+func (a *atImages) ReadImageAt(i int, p []byte, off int) error {
+	for k := range p {
+		p[k] = 0xFF
+		if off+k < len(a.Slots[i]) {
+			p[k] = a.Slots[i][off+k]
+		}
+	}
+	return nil
+}
+
+// A staged trace on a PLC with an ImageBuffer reads the update into it,
+// not a whole slot, and traces as the image sent whole does: with the
+// buffer as long as the image needs, and too short (it grows).
+func TestTraceStagedImageBuffer(t *testing.T) {
+	image := encode(t, lamp)
+	whole := fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, base64.StdEncoding.EncodeToString(image))
+	staged := `{"op":"trace","staged":true,"scans":4,"interval_us":10000,"set":{"2":{"%IX0.0":true}},"addresses":["%QX0.1"]}`
+	for _, size := range []int{1 << 12, 16} {
+		board, _ := NewVirtual("esp32", "24:6F:28:00:00:06")
+		store := &atImages{MemImageStore: &harden.MemImageStore{Size: 1 << 16}}
+		plc := &harden.PLC{
+			Golden:         func() harden.Image { return compile(t, golden) },
+			GoldenChecksum: compile(t, golden).Checksum(),
+			Interval:       time.Millisecond,
+			Images:         store,
+			ImageBuffer:    size,
+			TrialScans:     20,
+			Restarts:       -1,
+		}
+		c := New(board, plc)
+		c.HostTimeout = 50 * time.Millisecond
+		go func() { c.Stopped(plc.Run(0, c.OnScan)) }()
+		until(t, c, "scans", func(s Status) bool { return s.Scans > 2 })
+		var a, b message
+		call(t, c, whole, &a)
+		call(t, c, fmt.Sprintf(`{"op":"update.begin","size":%d}`, len(image)), nil)
+		call(t, c, fmt.Sprintf(`{"op":"update.write","data":%q}`, base64.StdEncoding.EncodeToString(image)), nil)
+		store.whole = 0
+		call(t, c, staged, &b)
+		if store.whole != 0 {
+			t.Errorf("buffer %d: %d whole slots read", size, store.whole)
+		}
+		ExpandTrace(a.Trace)
+		ExpandTrace(b.Trace)
+		if fmt.Sprint(a.Trace) != fmt.Sprint(b.Trace) {
+			t.Errorf("buffer %d: %+v whole, %+v staged", size, a.Trace, b.Trace)
+		}
+		call(t, c, `{"op":"update.abort"}`, nil)
+	}
+}

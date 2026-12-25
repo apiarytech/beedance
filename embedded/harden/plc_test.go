@@ -78,7 +78,7 @@ func newPLC(t *testing.T, store *MemImageStore) *PLC {
 		Golden:         func() Image { return compile(t, src) },
 		GoldenChecksum: compile(t, src).Checksum(),
 		Interval:       time.Microsecond,
-		Images:         store,
+		Images:         testStore(store),
 		TrialScans:     3,
 		Restarts:       -1,
 	}

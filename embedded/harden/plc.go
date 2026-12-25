@@ -79,9 +79,20 @@ type PLC struct {
 	// in place of a scan and onScan: write the update's next part in it.
 	OnHold func()
 
+	// ImageBuffer, with an Images that is an ImageReaderAt, is the bytes
+	// kept from the start for reading a program from its slot to decode
+	// it: at boot, at a commit, at a reload. Made at boot, while the heap
+	// is whole, and reused, it spares a small heap a piece the program's
+	// size later on, when scans have fragmented it and no free piece may
+	// be that large. A longer program gets a buffer of its own size,
+	// which is kept in turn. 0 reads with ReadImage, as a store whose
+	// flash is in the address space returns it with no copy.
+	ImageBuffer int
+
 	// Admit, if not nil, vets an update before CommitUpdate keeps it: im
-	// is the program decoded, data its encoding as flash holds it. An
-	// error refuses the update, and the program runs on.
+	// is the program decoded, data its encoding as flash holds it, valid
+	// only during the call. An error refuses the update, and the program
+	// runs on.
 	Admit func(im Image, data []byte) error
 	// Halt, if not nil, is called before each scan. An error stops the
 	// program: SafeState is called with it and Run returns it, with no
@@ -110,6 +121,11 @@ type PLC struct {
 	next     *Image
 	nextSlot int
 	builtins map[int]*object.Builtin
+	// imageBuf is what readImage reads into (ImageBuffer); stack is the
+	// operand stack of the PLC's VMs, the initialization's and then the
+	// scans', one after the other (vm.WithStackBuffer).
+	imageBuf []byte
+	stack    []object.Object
 }
 
 // Errors of the PLC and its updates.
@@ -202,7 +218,8 @@ func (p *PLC) Run(scans int, onScan func(machine *vm.VM)) error {
 func (p *PLC) runFrom(n, inRow *int, scans int, onScan func(machine *vm.VM)) error {
 	im := p.image
 	globals := make([]object.Object, im.Globals)
-	initVM := vm.NewWithGlobalsStore(im.Init, globals, p.VMOptions...)
+	opts := append(p.VMOptions[:len(p.VMOptions):len(p.VMOptions)], vm.WithStackBuffer(&p.stack))
+	initVM := vm.NewWithGlobalsStore(im.Init, globals, opts...)
 	for idx, b := range p.builtins {
 		initVM.SetBuiltin(idx, b)
 	}
@@ -218,7 +235,7 @@ func (p *PLC) runFrom(n, inRow *int, scans int, onScan func(machine *vm.VM)) err
 	// microcontroller's heap holds one VM's stack and frames, not two.
 	io := initVM.IO()
 	initVM = nil
-	scanVM := vm.NewWithGlobalsStore(im.Scan, globals, p.VMOptions...)
+	scanVM := vm.NewWithGlobalsStore(im.Scan, globals, opts...)
 	for idx, b := range p.builtins {
 		scanVM.SetBuiltin(idx, b)
 	}
@@ -326,7 +343,7 @@ func (p *PLC) reload() error {
 		}
 		return nil
 	}
-	data, err := p.Images.ReadImage(p.active)
+	data, err := p.readImage(p.active)
 	if err == nil {
 		var im Image
 		if im, err = DecodeImage(data); err == nil {

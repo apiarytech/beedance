@@ -380,6 +380,22 @@ func (d *decoder) next(n int) []byte {
 func (d *decoder) u64() uint64 { return binary.LittleEndian.Uint64(d.next(8)) }
 func (d *decoder) u32() uint32 { return binary.LittleEndian.Uint32(d.next(4)) }
 func (d *decoder) u8() byte    { return d.next(1)[0] }
+
+// bytes reads a length and that many bytes, copied once, into a slice of
+// that size: a program's code is the largest piece a decoded image holds.
+// A string made first, then converted, would ask a small heap for it
+// twice, and TinyGo's append rounds the piece up to a power of two.
+func (d *decoder) bytes() []byte {
+	n := d.u32()
+	if int(n) > len(d.b) {
+		d.err = true
+		return nil
+	}
+	b := make([]byte, n)
+	copy(b, d.next(int(n)))
+	return b
+}
+
 func (d *decoder) str() string {
 	n := d.u32()
 	if int(n) > len(d.b) {
