@@ -74,13 +74,14 @@ func TestUpdatesReadAt(t *testing.T) {
 }
 
 // Both ways of reading a slot agree on every slot, sound or spoiled, and
-// the parts read never copy the image: a commit, the boot after it, and
-// the marks read no whole slot but the image that runs.
+// with an ImageReaderAt no whole slot is copied: a commit, the boot after
+// it and the marks read in parts, and the image decoded into imageBuf.
 func TestReadSlotAt(t *testing.T) {
 	mem := &MemImageStore{Size: 1 << 12}
 	at := &atStore{MemImageStore: mem}
 	p := newPLC(t, mem)
 	p.Images = at
+	p.ImageBuffer = 1 << 12
 	data := encode(t, counter("100"))
 	if len(data) <= readChunk {
 		t.Fatalf("image of %d bytes: too short to read in parts", len(data))
@@ -90,8 +91,8 @@ func TestReadSlotAt(t *testing.T) {
 		if n++; n == 2 {
 			at.whole = 0
 			send(t, p, data, 64)
-			if at.whole != 1 {
-				t.Fatalf("commit read %d whole slots, want 1 (to decode it)", at.whole)
+			if at.whole != 0 {
+				t.Fatalf("commit read %d whole slots, want none", at.whole)
 			}
 		}
 	})
@@ -101,12 +102,14 @@ func TestReadSlotAt(t *testing.T) {
 	at.whole = 0
 	q := newPLC(t, mem)
 	q.Images = at
+	q.ImageBuffer = 1 << 12
 	q.Run(1, nil)
-	if q.Active() != 0 || at.whole != 1 {
-		t.Fatalf("boot: active %d, %d whole slots read, want slot 0 and 1", q.Active(), at.whole)
+	if q.Active() != 0 || at.whole != 0 {
+		t.Fatalf("boot: active %d, %d whole slots read, want slot 0 and none", q.Active(), at.whole)
 	}
-	if at.longest > readChunk {
-		t.Fatalf("a part of %d bytes, more than %d", at.longest, readChunk)
+	at.longest = 0
+	if _, ok := q.readSlot(0); !ok || at.longest > readChunk {
+		t.Fatalf("readSlot: ok %v, a part of %d bytes, more than %d", ok, at.longest, readChunk)
 	}
 
 	sound := append([]byte(nil), mem.Slots[0]...)
@@ -133,4 +136,43 @@ func TestReadSlotAt(t *testing.T) {
 	check("zeros after")
 	mem.Slots[0] = nil
 	check("empty")
+}
+
+// The buffer made at boot (ImageBuffer) is the one a commit reads into, and
+// the boot after; a longer image gets a longer buffer, kept in turn.
+func TestImageBufferReused(t *testing.T) {
+	mem := &MemImageStore{Size: 1 << 13}
+	at := &atStore{MemImageStore: mem}
+	p := newPLC(t, mem)
+	p.Images = at
+	p.ImageBuffer = 1 << 12
+	data := encode(t, counter("100"))
+	if len(data) > p.ImageBuffer {
+		t.Fatalf("image of %d bytes, more than the buffer", len(data))
+	}
+	var buf *byte
+	n := 0
+	err := p.Run(10, func(*vm.VM) {
+		if n++; n == 1 {
+			if cap(p.imageBuf) != p.ImageBuffer {
+				t.Fatalf("buffer of %d bytes at boot, want %d", cap(p.imageBuf), p.ImageBuffer)
+			}
+			buf = &p.imageBuf[:1][0]
+		}
+		if n == 2 {
+			send(t, p, data, 64)
+			if &p.imageBuf[:1][0] != buf {
+				t.Fatal("the commit made a buffer of its own")
+			}
+		}
+	})
+	if err != nil || p.Active() != 0 {
+		t.Fatalf("update: %v, active %d", err, p.Active())
+	}
+	p.ImageBuffer = 16
+	p.imageBuf = p.imageBuf[:0:16]
+	p.Run(1, nil)
+	if p.Active() != 0 || cap(p.imageBuf) < len(data) {
+		t.Fatalf("boot with a short buffer: active %d, buffer %d bytes", p.Active(), cap(p.imageBuf))
+	}
 }

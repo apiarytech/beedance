@@ -235,10 +235,16 @@ trial, so a program rolled back to finds its own.
 
 A store that is also a `harden.ImageReaderAt` (`ReadImageAt(slot, p,
 off)`) lets the PLC check a slot's CRC, trailer and marks in reads of 256
-bytes. Then only the image that runs is copied to RAM, to decode it: at
-boot the other slot costs nothing, and a commit reads its slot once. A
-store without it copies each slot it checks, which on a board with little
-RAM can leave a slot's worth of the heap held after boot.
+bytes. The image to decode is read into one buffer, made at boot
+(`PLC.ImageBuffer` bytes) and reused at every commit and reload. A
+board's heap is not compacted: after hours of scans it may have tens of
+KB free and no free piece a program's size. So the pieces a commit needs
+are kept from the start: the image buffer, and one operand stack for the
+PLC's VMs (`vm.WithStackBuffer`), as the rig keeps one for its traces.
+Set `ImageBuffer` to the largest program the board takes; a longer one
+gets a buffer of its own size, kept in turn. Left at 0, the image is
+what `ReadImage` gives: on a chip whose flash is in the address space
+(the RP2040), the flash itself, with no copy.
 
 A write to flash stops the chip for the length of an erase, tens of
 milliseconds, as code runs from the same flash. So:

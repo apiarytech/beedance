@@ -160,7 +160,7 @@ func DecodeImage(data []byte) (Image, error) {
 		}
 	}
 	for _, bc := range []**object.Bytecode{&im.Init, &im.Scan} {
-		*bc = &object.Bytecode{Instructions: []byte(d.str())}
+		*bc = &object.Bytecode{Instructions: d.bytes()}
 		for k := d.u32(); k > 0 && !d.err; k-- {
 			(*bc).Constants = append((*bc).Constants, d.any())
 		}

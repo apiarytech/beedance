@@ -149,6 +149,36 @@ func (p *PLC) readSlotAt(r ImageReaderAt, i int) (slot, bool) {
 	return p.checkSlot(i, n, tail[:4], tail[4:])
 }
 
+// readImage returns the image in slot i: with an ImageReaderAt and an
+// ImageBuffer, read into imageBuf, which the next readImage reuses; else
+// what ReadImage gives. It is the image as its header gives its length; a
+// header that is not an image's gives one that fails DecodeImage.
+func (p *PLC) readImage(i int) ([]byte, error) {
+	r, at := p.Images.(ImageReaderAt)
+	if !at || p.ImageBuffer <= 0 {
+		return p.Images.ReadImage(i)
+	}
+	if cap(p.imageBuf) < 8 {
+		p.imageBuf = make([]byte, 8)
+	}
+	head := p.imageBuf[:8]
+	if err := r.ReadImageAt(i, head, 0); err != nil {
+		return nil, err
+	}
+	n := 8 + int64(binary.LittleEndian.Uint32(head[4:])) + 4
+	if !bytes.Equal(head[:4], imageMagic[:]) || n > int64(r.ImageSize()) {
+		return head, nil
+	}
+	if int64(cap(p.imageBuf)) < n {
+		p.imageBuf = make([]byte, n)
+	}
+	data := p.imageBuf[:n]
+	if err := r.ReadImageAt(i, data, 0); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 // checkSlot checks what follows slot i's sound image of n bytes, whose
 // own CRC is imageCRC: after is the trailer, then the marks as far as
 // they were read.
@@ -207,12 +237,15 @@ func (p *PLC) boot() {
 	if p.Images == nil {
 		return
 	}
+	if _, at := p.Images.(ImageReaderAt); at && p.imageBuf == nil && p.ImageBuffer > 0 {
+		p.imageBuf = make([]byte, p.ImageBuffer)
+	}
 	for _, s := range p.slots() {
 		if s.started && !s.kept {
 			p.clear(s.i)
 			continue
 		}
-		data, err := p.Images.ReadImage(s.i)
+		data, err := p.readImage(s.i)
 		if err != nil {
 			continue
 		}
@@ -335,7 +368,7 @@ func (p *PLC) CommitUpdate() error {
 		return ErrUpdateSize
 	}
 	p.upd = nil
-	data, err := p.Images.ReadImage(u.slot)
+	data, err := p.readImage(u.slot)
 	if err != nil {
 		return err
 	}
