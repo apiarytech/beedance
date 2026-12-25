@@ -549,8 +549,8 @@ func TestTraceReusesStack(t *testing.T) {
 	}
 }
 
-// With a ReplyBuffer, a trace's reply is built in it, and is the reply a
-// controller without one gives.
+// With a ReplyBuffer, a trace decodes its image and builds its reply in
+// it, and the reply is the one a controller without one gives.
 func TestTraceReplyBuffer(t *testing.T) {
 	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
 	req := []byte(fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img))
@@ -566,6 +566,14 @@ func TestTraceReplyBuffer(t *testing.T) {
 		}
 		if &got[0] != start {
 			t.Fatalf("trace %d: the reply is not in the buffer", i+1)
+		}
+	}
+	// A buffer too short for the image (decoded into it past the reply's
+	// start) or the reply grows, and gives the same reply.
+	c.ReplyBuffer = make([]byte, 0, 32)
+	for i := range 2 {
+		if got := c.Handle(req); string(got) != want {
+			t.Fatalf("short buffer, trace %d: %s, want %s", i+1, got, want)
 		}
 	}
 }

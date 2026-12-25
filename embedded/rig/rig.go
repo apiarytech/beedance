@@ -718,6 +718,12 @@ type traceInput struct {
 // lineBase64 decodes the base64 string of a request's field from the line
 // itself: the field's text is not copied into a string first.
 func lineBase64(line []byte, field string) ([]byte, error) {
+	return lineBase64Into(nil, line, field)
+}
+
+// lineBase64Into is lineBase64 decoding into dst when it holds the bytes,
+// else into a slice of its own.
+func lineBase64Into(dst []byte, line []byte, field string) ([]byte, error) {
 	key := []byte(`"` + field + `":"`)
 	i := bytes.Index(line, key)
 	if i < 0 {
@@ -729,8 +735,12 @@ func lineBase64(line []byte, field string) ([]byte, error) {
 		return nil, fmt.Errorf("%s is not plain base64", field)
 	}
 	text = text[:end]
-	out := make([]byte, base64.StdEncoding.DecodedLen(len(text)))
-	n, err := base64.StdEncoding.Decode(out, text)
+	n := base64.StdEncoding.DecodedLen(len(text))
+	out := dst[:0]
+	if cap(dst) < n {
+		out = make([]byte, n)
+	}
+	n, err := base64.StdEncoding.Decode(out[:n], text)
 	return out[:n], err
 }
 
@@ -761,6 +771,10 @@ var ErrTraceUpdating = errors.New("rig: a download is under way: trace after it"
 // as each scan ends. It drives no pins, and the program the controller
 // runs keeps its variables: its scans wait while the trace runs, between
 // two of them.
+// traceReplyStart is the bytes of ReplyBuffer a trace's reply has written
+// when it decodes the image into the rest.
+const traceReplyStart = 16
+
 func (c *Controller) trace(line []byte) rawReply {
 	out := make([]byte, 0, 512)
 	if c.ReplyBuffer != nil {
@@ -791,7 +805,13 @@ func (c *Controller) trace(line []byte) rawReply {
 	if err != nil {
 		return end(err)
 	}
-	data, err := lineBase64(line, "data")
+	// The image is decoded into ReplyBuffer past the reply's start: it is
+	// done with, decoded into objects, before the reply reaches it.
+	var into []byte
+	if c.ReplyBuffer != nil && cap(c.ReplyBuffer) > traceReplyStart {
+		into = c.ReplyBuffer[traceReplyStart:cap(c.ReplyBuffer)]
+	}
+	data, err := lineBase64Into(into, line, "data")
 	if err != nil {
 		return end(err)
 	}
