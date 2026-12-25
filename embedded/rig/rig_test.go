@@ -392,6 +392,45 @@ func TestTrace(t *testing.T) {
 	fails(t, c, fmt.Sprintf(`{"op":"trace","data":%q,"scans":3,"set":{"2":{"%%IX0.0":5}}}`, img), "scan 2: %IX0.0")
 }
 
+// An image too long for one line is sent in parts as an update and traced
+// staged: the same trace as sent whole, and the update is left as it was,
+// to abort; the program that runs is not changed.
+func TestTraceStaged(t *testing.T) {
+	image := encode(t, lamp)
+	whole := fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true,"%%IW0":7}},"addresses":["%%QX0.1","%%IW0"]}`, base64.StdEncoding.EncodeToString(image))
+	staged := `{"op":"trace","staged":true,"scans":4,"interval_us":10000,"set":{"2":{"%IX0.0":true,"%IW0":7}},"addresses":["%QX0.1","%IW0"]}`
+	c, _ := newController(t)
+	until(t, c, "scans", func(s Status) bool { return s.Scans > 2 })
+	fails(t, c, staged, "no update")
+	var a, b message
+	call(t, c, whole, &a)
+	call(t, c, fmt.Sprintf(`{"op":"update.begin","size":%d}`, len(image)), nil)
+	call(t, c, fmt.Sprintf(`{"op":"update.write","data":%q}`, base64.StdEncoding.EncodeToString(image[:20])), nil)
+	fails(t, c, staged, "size")
+	call(t, c, fmt.Sprintf(`{"op":"update.write","data":%q}`, base64.StdEncoding.EncodeToString(image[20:])), nil)
+	fails(t, c, whole, "download is under way") // a whole one waits
+	call(t, c, staged, &b)
+	call(t, c, staged, &b) // twice: the update is still there
+	ExpandTrace(a.Trace)
+	ExpandTrace(b.Trace)
+	if len(a.Trace) != 4 || len(b.Trace) != 4 {
+		t.Fatalf("traces of %d and %d scans", len(a.Trace), len(b.Trace))
+	}
+	for i := range a.Trace {
+		if a.Trace[i].Sum != b.Trace[i].Sum || fmt.Sprint(a.Trace[i].Values) != fmt.Sprint(b.Trace[i].Values) {
+			t.Errorf("scan %d: %+v whole, %+v staged", i+1, a.Trace[i], b.Trace[i])
+		}
+	}
+	call(t, c, `{"op":"update.abort"}`, nil)
+	fails(t, c, staged, "no update")
+	var st message
+	call(t, c, `{"op":"status"}`, &st)
+	if st.Status == nil || st.Status.Checksum != compile(t, golden).Checksum() {
+		t.Errorf("the program that runs changed: %+v", st.Status)
+	}
+	until(t, c, "scans after", func(s Status) bool { return s.Scans > 10 })
+}
+
 // JSON has no NaN or infinity: a status or trace with one still encodes.
 func TestPlainNonFinite(t *testing.T) {
 	for _, c := range []struct {

@@ -36,6 +36,10 @@ func parseTraceRequest(line []byte) (traceRequest, error) {
 			return p.integer(&req.From)
 		case strings.EqualFold(key, "interval_us"):
 			return p.integer(&req.IntervalUs)
+		case strings.EqualFold(key, "staged"):
+			v, err := p.value()
+			req.Staged = v == true
+			return err
 		case strings.EqualFold(key, "slots"):
 			if p.null() {
 				return nil

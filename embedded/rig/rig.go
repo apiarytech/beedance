@@ -690,6 +690,10 @@ type traceRequest struct {
 	Set        map[int]map[string]any `json:"set"`
 	Slots      []int                  `json:"slots"`
 	Addresses  []string               `json:"addresses"`
+	// Staged traces the update written by update.begin and update.write,
+	// not committed, in place of data: an image too long for one line.
+	// The update stays as it was; update.abort ends it.
+	Staged bool `json:"staged"`
 	// inputs are Set as parseTraceRequest reads it: a list, not a map a
 	// scan, which is most of a lesson's request on a board's heap.
 	inputs []traceInput
@@ -770,7 +774,16 @@ func (c *Controller) trace(line []byte) rawReply {
 	if err != nil {
 		return end(err)
 	}
-	data, err := lineBase64(line, "data")
+	var data []byte
+	if req.Staged {
+		err = c.do(func() error {
+			var e error
+			data, e = c.PLC.StagedImage()
+			return e
+		})
+	} else {
+		data, err = lineBase64(line, "data")
+	}
 	if err != nil {
 		return end(err)
 	}
@@ -828,8 +841,10 @@ func (c *Controller) trace(line []byte) rawReply {
 		return e
 	}
 	if c.PLC != nil {
+		// A staged trace is of the update being written, so it runs while
+		// one is; any trace waits for a committed one to start.
 		c.mu.Lock()
-		busy := c.updating || c.pending
+		busy := c.pending || c.updating && !req.Staged
 		c.mu.Unlock()
 		if busy {
 			return end(ErrTraceUpdating)
