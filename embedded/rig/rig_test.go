@@ -577,3 +577,19 @@ func TestTraceReplyBuffer(t *testing.T) {
 		}
 	}
 }
+
+// A trace that clears the stack when done gives the same reply (on the
+// host harden.ClearStack does nothing; under TinyGo it zeroes the stack).
+func TestTraceClearStack(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := []byte(fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img))
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:05")
+	want := string(New(board, nil).Handle(req))
+	c := New(board, nil)
+	c.ClearStack = 4 << 10
+	for i := range 2 {
+		if got := c.Handle(req); string(got) != want {
+			t.Fatalf("trace %d: %s, want %s", i+1, got, want)
+		}
+	}
+}

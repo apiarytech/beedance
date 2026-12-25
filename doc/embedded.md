@@ -246,6 +246,16 @@ gets a buffer of its own size, kept in turn. Left at 0, the image is
 what `ReadImage` gives: on a chip whose flash is in the address space
 (the RP2040), the flash itself, with no copy.
 
+The rig's traces keep two pieces too: `Controller.ReplyBuffer`, which a
+trace builds its reply in and decodes its image into, and the VMs'
+operand stack. TinyGo's collector takes every word on a stack for a
+pointer, including words a returned call left there: on the classic
+ESP32 they kept a finished trace's image, VMs and values (11 KB) on the
+heap until the next one. `Controller.ClearStack` is the bytes of stack a
+trace zeroes when it is done (`harden.ClearStack`), on both goroutines it
+used; the firmware sets it, as it knows its stacks' size (8 KB on the
+ESP32 and the Pico).
+
 A write to flash stops the chip for the length of an erase, tens of
 milliseconds, as code runs from the same flash. So:
 

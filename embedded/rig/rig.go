@@ -246,6 +246,12 @@ type Controller struct {
 	// reply never asks a fragmented heap for a new piece as it grows. A
 	// longer reply grows it, and the longer buffer is kept.
 	ReplyBuffer []byte
+	// ClearStack is the bytes of stack a trace clears when it is done, on
+	// the PLC's goroutine that ran it and on the host's that decoded its
+	// image (harden.ClearStack): under TinyGo, words left there kept a
+	// trace's image, VMs and values on the heap until the next trace. 0
+	// clears none; it must leave room on both goroutines' stacks.
+	ClearStack int
 
 	mu       sync.Mutex
 	running  bool // a test's run: the host drives the pins
@@ -869,6 +875,7 @@ func (c *Controller) trace(line []byte) rawReply {
 		defer c.traceMu.Unlock()
 		o.VMOptions = append(o.VMOptions[:len(o.VMOptions):len(o.VMOptions)], vm.WithStackBuffer(&c.traceStack))
 		_, e := harden.Trace(im, o)
+		harden.ClearStack(c.ClearStack)
 		return e
 	}
 	if c.PLC != nil {
@@ -888,6 +895,7 @@ func (c *Controller) trace(line []byte) rawReply {
 	// keep the image and the inputs on a board's heap.
 	im, o, req = harden.Image{}, harden.TraceOptions{}, traceRequest{}
 	vals, last = nil, nil
+	harden.ClearStack(c.ClearStack)
 	return end(err)
 }
 
