@@ -240,6 +240,12 @@ type Controller struct {
 	Ops map[string]func(req []byte) (any, error)
 	// LicenceStatus, if not nil, is what status reports as licence.
 	LicenceStatus func() any
+	// ReplyBuffer, if not nil, is where a trace builds its reply, valid
+	// until the next request: a firmware that writes each reply before it
+	// reads the next request makes it once, at boot, so that a trace's
+	// reply never asks a fragmented heap for a new piece as it grows. A
+	// longer reply grows it, and the longer buffer is kept.
+	ReplyBuffer []byte
 
 	mu       sync.Mutex
 	running  bool // a test's run: the host drives the pins
@@ -756,7 +762,11 @@ var ErrTraceUpdating = errors.New("rig: a download is under way: trace after it"
 // runs keeps its variables: its scans wait while the trace runs, between
 // two of them.
 func (c *Controller) trace(line []byte) rawReply {
-	out := append(make([]byte, 0, 512), `{"trace":[`...)
+	out := make([]byte, 0, 512)
+	if c.ReplyBuffer != nil {
+		out = c.ReplyBuffer[:0]
+	}
+	out = append(out, `{"trace":[`...)
 	n := 0
 	end := func(err error) rawReply {
 		if n == 0 {
@@ -771,7 +781,11 @@ func (c *Controller) trace(line []byte) rawReply {
 			out = append(out, `"error":`...)
 			out = appendJSONString(out, err.Error())
 		}
-		return rawReply(append(out, '}'))
+		out = append(out, '}')
+		if c.ReplyBuffer != nil {
+			c.ReplyBuffer = out[:0]
+		}
+		return rawReply(out)
 	}
 	req, err := parseTraceRequest(line)
 	if err != nil {

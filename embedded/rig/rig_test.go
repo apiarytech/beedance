@@ -548,3 +548,24 @@ func TestTraceReusesStack(t *testing.T) {
 		}
 	}
 }
+
+// With a ReplyBuffer, a trace's reply is built in it, and is the reply a
+// controller without one gives.
+func TestTraceReplyBuffer(t *testing.T) {
+	img := base64.StdEncoding.EncodeToString(encode(t, lamp))
+	req := []byte(fmt.Sprintf(`{"op":"trace","data":%q,"scans":4,"interval_us":10000,"set":{"2":{"%%IX0.0":true}},"addresses":["%%QX0.1"]}`, img))
+	board, _ := NewVirtual("esp32", "24:6F:28:00:00:04")
+	want := string(New(board, nil).Handle(req))
+	c := New(board, nil)
+	c.ReplyBuffer = make([]byte, 0, 4096)
+	start := &c.ReplyBuffer[:1][0]
+	for i := range 3 {
+		got := c.Handle(req)
+		if string(got) != want {
+			t.Fatalf("trace %d: %s, want %s", i+1, got, want)
+		}
+		if &got[0] != start {
+			t.Fatalf("trace %d: the reply is not in the buffer", i+1)
+		}
+	}
+}
