@@ -11,6 +11,7 @@
 package sil
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -520,6 +521,53 @@ func TestRigIdentify(t *testing.T) {
 	go ServeRig(ctx, s2, &tank{})
 	if _, err := NewRig(c2).Identify(ctx); err == nil || !strings.Contains(err.Error(), "does not identify") {
 		t.Errorf("a rig without Identify: %v", err)
+	}
+}
+
+// A bridge passes the ops it has no case for to a rig that is itself a
+// connection to a board (a Requester, as Rig is), and sends back the
+// board's reply as it came, its errors too: a firmware's own ops (a
+// controller's mem) reach the board. A rig that is not a Requester
+// refuses them.
+func TestRigPassThrough(t *testing.T) {
+	ctx := context.Background()
+	// The board: answers mem, refuses anything else as embedded/rig does.
+	b, board := net.Pipe()
+	defer b.Close()
+	go func() {
+		in := bufio.NewReader(board)
+		for {
+			line, err := in.ReadString('\n')
+			if err != nil {
+				return
+			}
+			reply := `{"error":"unknown op \"zzz\""}`
+			if strings.Contains(line, `"mem"`) {
+				reply = `{"heap_inuse":50096,"heap_sys":116058,"slot":32768}`
+			}
+			board.Write([]byte(reply + "\n"))
+		}
+	}()
+	c, s := net.Pipe()
+	defer c.Close()
+	go ServeRig(ctx, s, NewRig(b))
+	page := NewRig(c)
+	for _, tc := range []struct{ req, want string }{
+		{`{"op":"mem"}`, `{"heap_inuse":50096,"heap_sys":116058,"slot":32768}`},
+		{`{"op":"zzz","data":"x"}`, `{"error":"unknown op \"zzz\""}`},
+	} {
+		got, err := page.Request(ctx, []byte(tc.req))
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s: %s, %v; want %s", tc.req, got, err, tc.want)
+		}
+	}
+
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	go ServeRig(ctx, s2, &tank{})
+	got, err := NewRig(c2).Request(ctx, []byte(`{"op":"mem"}`))
+	if err != nil || !strings.Contains(string(got), `unknown op \"mem\"`) {
+		t.Errorf("a rig that is not a Requester: %s, %v", got, err)
 	}
 }
 

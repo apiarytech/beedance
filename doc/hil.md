@@ -217,6 +217,13 @@ for {
 }
 ```
 
+A bridge is `sil.ServeRig` around a `sil.Rig`, a connection to a board
+(`sil.OpenRig`). A request `sil.ServeRig` has no case for goes to the
+board as it came, and the board's reply comes back as it came, an error
+too, when its `sil.IO` is a `sil.Requester`, as `sil.Rig` is: a
+firmware's own ops reach the board through a bridge that does not know
+them. Any other `sil.IO` refuses such a request with `unknown op`.
+
 ## From Go
 
 ```go

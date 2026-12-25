@@ -105,6 +105,14 @@ type Identifier interface {
 	Identify(ctx context.Context) (Identity, error)
 }
 
+// Requester is an IO that is itself the far end of a rig protocol
+// connection, as Rig is. ServeRig passes it the requests it has no case
+// for, as they came, and sends back its reply as it came: a firmware's own
+// ops reach the board through a bridge that does not know them.
+type Requester interface {
+	Request(ctx context.Context, line []byte) ([]byte, error)
+}
+
 // MaxRigLine bounds one line of the rig protocol.
 const MaxRigLine = 1 << 20
 
@@ -360,7 +368,8 @@ func (r *Rig) Request(ctx context.Context, line []byte) ([]byte, error) {
 // If the client goes away within a run, h.End is called, so the rig can
 // make the plant safe. identify is answered when h is an Identifier,
 // status and the update ops when it is a Programmable, set when it is an
-// InputSetter.
+// InputSetter. Any other op is passed to h when it is a Requester, and
+// refused when it is not.
 func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 	in := bufio.NewReaderSize(conn, 64<<10)
 	types := map[string]string{}
@@ -375,11 +384,12 @@ func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 			return err
 		}
 		var req rigMessage
-		if err := readLine(in, &req); err != nil {
-			if errors.Is(err, io.EOF) {
+		line, rerr := readLine(in, &req)
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
 				return nil
 			}
-			return err
+			return rerr
 		}
 		var rep rigMessage
 		var err error
@@ -460,7 +470,18 @@ func ServeRig(ctx context.Context, conn io.ReadWriter, h IO) error {
 			}
 			err = s.SetInputs(ctx, req.Inputs)
 		default:
-			err = fmt.Errorf("unknown op %q", req.Op)
+			r, ok := h.(Requester)
+			if !ok {
+				err = fmt.Errorf("unknown op %q", req.Op)
+				break
+			}
+			var raw []byte
+			if raw, err = r.Request(ctx, line); err == nil {
+				if _, err := conn.Write(append(raw, '\n')); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		if err != nil {
 			rep = rigMessage{Error: err.Error()}
@@ -501,14 +522,15 @@ func writeLine(w io.Writer, m rigMessage) error {
 	return err
 }
 
-func readLine(r *bufio.Reader, m *rigMessage) error {
+// readLine reads one line into m, and returns the line as it came.
+func readLine(r *bufio.Reader, m *rigMessage) ([]byte, error) {
 	line, err := readRaw(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dec := json.NewDecoder(strings.NewReader(string(line)))
 	dec.UseNumber()
-	return dec.Decode(m)
+	return line, dec.Decode(m)
 }
 
 // readRaw reads one line, without its newline.
