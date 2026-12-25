@@ -27,9 +27,12 @@
 //
 // Each step is a BOOL _sfc_<step>_X, TRUE for the initial step, and a TON
 // _sfc_<step>_E whose ET is its elapsed time; each action
-// keeps its state in _sfc_a<n>_Q, _qual, _cnt, _active, _t and _d (IEC names
-// are case-insensitive, so no two differ by case alone); a timed qualifier measures
-// time with a TON. Actions run in the order they are first named, steps
+// keeps its state in _sfc_a<n>_Q and, as its qualifiers need them, _qual
+// (P, S and the timed ones), _cnt (P), and _active, _t and _d (the timed
+// ones, which measure time with the TON _t). IEC names are
+// case-insensitive, so no two differ by case alone. Only the logic of the
+// qualifiers an action uses is written: an action of N alone is one
+// assignment. Actions run in the order they are first named, steps
 // and transitions in the order they are written.
 package sfc
 
@@ -264,7 +267,16 @@ func Lower(pou string, chart *ast.SFCProgram, bools map[string]bool) ([]*ast.Var
 	decls = append(decls, "_sfc_any : BOOL;", "_sfc_qq : INT;")
 	for _, a := range actions {
 		p := a.prefix()
-		decls = append(decls, p+"Q : BOOL;", p+"qual : INT;", p+"cnt : INT;", p+"active : BOOL;", p+"t : TON;", p+"d : TIME;")
+		decls = append(decls, p+"Q : BOOL;")
+		if a.needsQual() {
+			decls = append(decls, p+"qual : INT;")
+		}
+		if a.uses(qP) {
+			decls = append(decls, p+"cnt : INT;")
+		}
+		if a.timed() {
+			decls = append(decls, p+"active : BOOL;", p+"t : TON;", p+"d : TIME;")
+		}
 		if a.hasP0() {
 			decls = append(decls, p+"w0 : BOOL;", p+"p0 : BOOL;")
 		}
@@ -481,11 +493,55 @@ func (g *gen) expr(e ast.Expression) string {
 	return fmt.Sprintf("_SFC_EXPR_%d", len(g.exprs)-1)
 }
 
-// control writes an action's control logic: the evaluator's evaluateAction.
+// uses says whether any of a's associations has one of the qualifier
+// codes.
+func (a *action) uses(codes ...int) bool {
+	for _, as := range a.assocs {
+		for _, c := range codes {
+			if as.code == c {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// timed says whether a has a timed qualifier: it keeps a TON, its state
+// and its duration.
+func (a *action) timed() bool { return a.uses(qD, qL, qSD, qDS, qSL) }
+
+// stored says whether a has a qualifier that holds it with no step active.
+func (a *action) stored() bool { return a.uses(qS, qSD, qDS, qSL) }
+
+// needsQual says whether a keeps the qualifier it last had: to reset its
+// timer or count when that changes, or to hold it when no step is active.
+func (a *action) needsQual() bool { return a.timed() || a.stored() || a.uses(qP) }
+
+// control writes an action's control logic: the evaluator's
+// evaluateAction. Only what a's qualifiers use is written: an action of N
+// alone, the common case, is a line.
 func (g *gen) control(a *action) {
 	p := a.prefix()
+	if !a.uses(qP, qD, qL, qSD, qDS, qSL, qS, qR) {
+		// N, P0 or nothing: active while one of its N steps is.
+		var on []string
+		for _, as := range a.assocs {
+			if as.code == qN {
+				on = append(on, stepVar(as.step))
+			}
+		}
+		if len(on) == 0 {
+			on = []string{"FALSE"}
+		}
+		g.line("%sQ := %s;", p, strings.Join(on, " OR "))
+		g.p0(a)
+		return
+	}
 	start := fmt.Sprintf("%st(IN := TRUE, PT := %s);", p, forever)
-	reset := fmt.Sprintf("%sactive := FALSE; %st(IN := FALSE);", p, p)
+	reset := ""
+	if a.timed() {
+		reset = fmt.Sprintf("%sactive := FALSE; %st(IN := FALSE);", p, p)
+	}
 	g.line("_sfc_any := FALSE; _sfc_qq := %d;", qNone)
 	for _, as := range a.assocs {
 		if as.code == qP0 {
@@ -505,52 +561,120 @@ func (g *gen) control(a *action) {
 		g.line("END_IF;")
 	}
 	g.line("IF _sfc_any THEN")
-	g.line("IF _sfc_qq <> %squal THEN %s %scnt := 0; END_IF;", p, reset, p)
-	g.line("%squal := _sfc_qq;", p)
-	g.line("IF _sfc_qq = %d OR _sfc_qq = %d THEN %sQ := TRUE;", qN, qS, p)
-	g.line("ELSIF _sfc_qq = %d THEN %sQ := FALSE; %s", qR, p, reset)
-	g.line("ELSIF _sfc_qq = %d THEN %sQ := %scnt = 0; %scnt := %scnt + 1;", qP, p, p, p, p)
-	g.line("ELSIF _sfc_qq = %d OR _sfc_qq = %d THEN", qD, qL)
-	g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); END_IF;", p, p, p)
-	g.line("%s", start)
-	g.line("IF _sfc_qq = %d THEN %sQ := %st.ET >= %sd; ELSE %sQ := %st.ET < %sd; END_IF;", qD, p, p, p, p, p, p)
-	g.line("ELSIF _sfc_qq = %d OR _sfc_qq = %d THEN", qSD, qDS)
-	g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); %s %sQ := FALSE;", p, p, p, start, p)
-	g.line("ELSIF NOT %sQ THEN %s IF %st.ET >= %sd THEN %sQ := TRUE; END_IF;", p, start, p, p, p)
-	g.line("END_IF;")
-	g.line("ELSIF _sfc_qq = %d THEN", qSL)
-	g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); %s %sQ := TRUE;", p, p, p, start, p)
-	g.line("ELSE %s IF %st.ET >= %sd THEN %sQ := FALSE; END_IF;", start, p, p, p)
-	g.line("END_IF;")
-	g.line("END_IF;")
-	g.line("ELSE") // no active step: what the stored qualifiers keep
-	g.line("IF %squal = %d THEN", p, qS)
-	g.line("%sQ := %sQ;", p, p)
-	g.line("ELSIF %squal = %d THEN", p, qSD) // stored at once: comes on when the time is up
-	g.line("IF NOT %sQ AND %sactive THEN %s IF %st.ET >= %sd THEN %sQ := TRUE; END_IF; END_IF;", p, p, start, p, p, p)
-	g.line("ELSIF %squal = %d THEN", p, qDS) // stored only once the time was up: cancelled if not yet
-	g.line("IF NOT %sQ THEN %s END_IF;", p, reset)
-	g.line("ELSIF %squal = %d THEN", p, qSL)
-	g.line("IF %sQ AND %sactive THEN %s IF %st.ET >= %sd THEN %sQ := FALSE; END_IF; END_IF;", p, p, start, p, p, p)
-	g.line("ELSE")
-	g.line("%sQ := FALSE;", p)
-	g.line("%scnt := 0;", p) // a P action pulses again on its step's next activation
-	g.line("IF %squal = %d OR %squal = %d THEN %s END_IF;", p, qD, p, qL, reset)
-	g.line("END_IF;")
-	g.line("END_IF;")
-	// P0: active for one scan when its step has just become inactive (the
-	// steps it is P0 on were active when last seen, and none is now).
-	if a.hasP0() {
-		var now []string
-		for _, as := range a.assocs {
-			if as.code == qP0 {
-				now = append(now, stepVar(as.step))
-			}
-		}
-		g.line("_sfc_any := %s;", strings.Join(now, " OR "))
-		g.line("%sp0 := %sw0 AND NOT _sfc_any; %sw0 := _sfc_any;", p, p, p)
-		g.line("IF %sp0 THEN %sQ := TRUE; END_IF;", p, p)
+	switch {
+	case a.timed() && a.uses(qP):
+		g.line("IF _sfc_qq <> %squal THEN %s %scnt := 0; END_IF;", p, reset, p)
+	case a.timed():
+		g.line("IF _sfc_qq <> %squal THEN %s END_IF;", p, reset)
+	case a.uses(qP):
+		g.line("IF _sfc_qq <> %squal THEN %scnt := 0; END_IF;", p, p)
 	}
+	if a.needsQual() {
+		g.line("%squal := _sfc_qq;", p)
+	}
+	// The qualifier in force: one branch for each kind a uses.
+	type branch struct {
+		codes []int
+		body  func()
+	}
+	var branches []branch
+	add := func(body func(), codes ...int) {
+		if a.uses(codes...) {
+			branches = append(branches, branch{codes, body})
+		}
+	}
+	add(func() { g.line("%sQ := TRUE;", p) }, qN, qS)
+	add(func() { g.line("%sQ := FALSE; %s", p, reset) }, qR)
+	add(func() { g.line("%sQ := %scnt = 0; %scnt := %scnt + 1;", p, p, p, p) }, qP)
+	add(func() {
+		g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); END_IF;", p, p, p)
+		g.line("%s", start)
+		g.line("IF _sfc_qq = %d THEN %sQ := %st.ET >= %sd; ELSE %sQ := %st.ET < %sd; END_IF;", qD, p, p, p, p, p, p)
+	}, qD, qL)
+	add(func() {
+		g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); %s %sQ := FALSE;", p, p, p, start, p)
+		g.line("ELSIF NOT %sQ THEN %s IF %st.ET >= %sd THEN %sQ := TRUE; END_IF;", p, start, p, p, p)
+		g.line("END_IF;")
+	}, qSD, qDS)
+	add(func() {
+		g.line("IF NOT %sactive THEN %sactive := TRUE; %st(IN := FALSE); %s %sQ := TRUE;", p, p, p, start, p)
+		g.line("ELSE %s IF %st.ET >= %sd THEN %sQ := FALSE; END_IF;", start, p, p, p)
+		g.line("END_IF;")
+	}, qSL)
+	if len(branches) == 1 {
+		branches[0].body()
+	} else {
+		for i, b := range branches {
+			var is []string
+			for _, c := range b.codes {
+				if a.uses(c) {
+					is = append(is, fmt.Sprintf("_sfc_qq = %d", c))
+				}
+			}
+			g.line("%s %s THEN", map[bool]string{true: "IF", false: "ELSIF"}[i == 0], strings.Join(is, " OR "))
+			b.body()
+		}
+		g.line("END_IF;")
+	}
+	g.line("ELSE") // no active step: what the stored qualifiers keep
+	type kept struct {
+		code int
+		body func()
+	}
+	var held []kept
+	keep := func(code int, body func()) {
+		if a.uses(code) {
+			held = append(held, kept{code, body})
+		}
+	}
+	keep(qS, func() { g.line("%sQ := %sQ;", p, p) })
+	keep(qSD, func() { // stored at once: comes on when the time is up
+		g.line("IF NOT %sQ AND %sactive THEN %s IF %st.ET >= %sd THEN %sQ := TRUE; END_IF; END_IF;", p, p, start, p, p, p)
+	})
+	keep(qDS, func() { // stored only once the time was up: cancelled if not yet
+		g.line("IF NOT %sQ THEN %s END_IF;", p, reset)
+	})
+	keep(qSL, func() {
+		g.line("IF %sQ AND %sactive THEN %s IF %st.ET >= %sd THEN %sQ := FALSE; END_IF; END_IF;", p, p, start, p, p, p)
+	})
+	for i, k := range held {
+		g.line("%s %squal = %d THEN", map[bool]string{true: "IF", false: "ELSIF"}[i == 0], p, k.code)
+		k.body()
+	}
+	if len(held) > 0 {
+		g.line("ELSE")
+	}
+	g.line("%sQ := FALSE;", p)
+	if a.uses(qP) {
+		g.line("%scnt := 0;", p) // a P action pulses again on its step's next activation
+	}
+	if a.uses(qD, qL) {
+		g.line("IF %squal = %d OR %squal = %d THEN %s END_IF;", p, qD, p, qL, reset)
+	}
+	if len(held) > 0 {
+		g.line("END_IF;")
+	}
+	g.line("END_IF;")
+	g.p0(a)
+}
+
+// p0 writes a P0 action's pulse: active for one scan when its step has
+// just become inactive (the steps it is P0 on were active when last seen,
+// and none is now).
+func (g *gen) p0(a *action) {
+	if !a.hasP0() {
+		return
+	}
+	p := a.prefix()
+	var now []string
+	for _, as := range a.assocs {
+		if as.code == qP0 {
+			now = append(now, stepVar(as.step))
+		}
+	}
+	g.line("_sfc_any := %s;", strings.Join(now, " OR "))
+	g.line("%sp0 := %sw0 AND NOT _sfc_any; %sw0 := _sfc_any;", p, p, p)
+	g.line("IF %sp0 THEN %sQ := TRUE; END_IF;", p, p)
 }
 
 // hasP0 says whether a is P0 on any step.
