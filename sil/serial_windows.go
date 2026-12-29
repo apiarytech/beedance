@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -52,6 +53,9 @@ type commTimeouts struct {
 	WriteTotalTimeoutMultiplier uint32
 	WriteTotalTimeoutConstant   uint32
 }
+
+// readWait is how long, in milliseconds, one read of a COM port waits.
+const readWait = 200
 
 // openSerial opens a COM port raw, 8N1 at baud, DTR on and RTS off unless
 // l says otherwise (a USB CDC device such as a Pico sends only with DTR
@@ -92,11 +96,36 @@ func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %v", path, err)
 	}
-	// A read returns when a byte arrives, waiting up to ~49 days for one.
-	t := commTimeouts{ReadIntervalTimeout: 0xFFFFFFFF, ReadTotalTimeoutMultiplier: 0xFFFFFFFF, ReadTotalTimeoutConstant: 0xFFFFFFFE}
+	// A read returns when a byte arrives, or with none after readWait;
+	// serialPort then reads again. Closing the port waits for the read under
+	// way, so one without an end kept the port open for good after a board
+	// stopped answering.
+	t := commTimeouts{ReadIntervalTimeout: 0xFFFFFFFF, ReadTotalTimeoutMultiplier: 0xFFFFFFFF, ReadTotalTimeoutConstant: readWait}
 	if ok, _, err := procSetCommTimeout.Call(h, uintptr(unsafe.Pointer(&t))); ok == 0 {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %v", path, err)
 	}
-	return f, nil
+	return serialPort{f}, nil
+}
+
+// serialPort is an open COM port. Some drivers (a CH340's, on the first
+// read after the port is opened) end a read with no bytes before one has
+// arrived, whatever the timeouts say; os.File calls that io.EOF, and the
+// reply would then be taken for the next request's. A COM port has no end:
+// serialPort reads again. A port that is closed or unplugged still fails.
+type serialPort struct {
+	*os.File
+}
+
+func (p serialPort) Read(b []byte) (int, error) { return readOn(p.File, b) }
+
+// readOn reads from r until a byte or an error other than io.EOF comes.
+func readOn(r io.Reader, b []byte) (int, error) {
+	for {
+		n, err := r.Read(b)
+		if n > 0 || err != io.EOF || len(b) == 0 {
+			return n, err
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
