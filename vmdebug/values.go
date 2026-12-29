@@ -223,8 +223,21 @@ func snapshot(o object.Object, depth int) object.Object {
 	return h
 }
 
-// parseExpression parses one Structured Text expression.
+// parseExpression parses one Structured Text expression. A variable may
+// have an SFC action qualifier's name (S, R, D, L, ...), which where a
+// statement may stand begins an action's association: what does not parse
+// as it is, is tried in parentheses, where only an expression may stand.
 func parseExpression(text string) (ast.Expression, error) {
+	e, err := parseOne(text)
+	if err != nil {
+		if in, inErr := parseOne("(" + text + ")"); inErr == nil {
+			return in, nil
+		}
+	}
+	return e, err
+}
+
+func parseOne(text string) (ast.Expression, error) {
 	p := parser.New(lexer.New(text + ";"))
 	program := p.ParseProgram()
 	if errs := p.Errors(); len(errs) > 0 {
