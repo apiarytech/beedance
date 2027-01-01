@@ -14,8 +14,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DefaultBaud is a serial rig's speed unless its address gives one. A USB
@@ -35,6 +37,8 @@ const DefaultBaud = 115200
 // reset. A USB CDC device (a Raspberry Pi Pico's) sends only with one on.
 // Left out, a line is as the system leaves it, except on Windows: DTR on
 // and RTS off there.
+//
+// What a serial port holds as it is opened is dropped (settle).
 func OpenRig(ctx context.Context, addr string) (*Rig, error) {
 	rest, ok := strings.CutPrefix(addr, "serial:")
 	if !ok {
@@ -97,4 +101,34 @@ func parseSerial(rest string) (path string, baud int, l lines, err error) {
 		}
 	}
 	return path, baud, l, nil
+}
+
+// settleQuiet is how long a port just opened must say nothing, and
+// settleMax how long to wait for that.
+const (
+	settleQuiet = 100 * time.Millisecond
+	settleMax   = 2 * time.Second
+)
+
+// settle reads away what a port holds as it is opened: what the board said
+// with no one connected, such as the boot messages an ESP32-S3 prints on
+// its own USB port at a reset, or the rest of a reply whose reader left.
+// Taken for a reply, a line of it would put every later reply one request
+// late. read returns what there is, or nothing (io.EOF too) after a short
+// wait. A port that is never quiet is left to the requests.
+func settle(read func([]byte) (int, error), quiet, most time.Duration) error {
+	b := make([]byte, 512)
+	start := time.Now()
+	for last := start; time.Since(last) < quiet && time.Since(start) < most; {
+		n, err := read(b)
+		switch {
+		case n > 0:
+			last = time.Now()
+		case err != nil && err != io.EOF:
+			return err
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return nil
 }

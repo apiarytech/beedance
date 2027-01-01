@@ -49,6 +49,8 @@ beedance -test -io serial:COM3?baud=9600 tests.st
 otherwise). It implies `-realtime`: scans run `-interval` apart on the
 wall clock, and timers read it. `-realtime` on its own runs the tests on
 the wall clock without I/O.
+What a serial port holds as it is opened, such as a board's boot messages,
+is dropped.
 
 Every engine runs against the rig. On the go and wasm engines, the I/O
 points are the located variables the test program declares, exchanged

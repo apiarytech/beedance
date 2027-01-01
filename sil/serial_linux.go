@@ -51,7 +51,7 @@ func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 	t.Cflag &^= syscall.CSIZE | syscall.PARENB | syscall.CSTOPB | cbaud
 	t.Cflag |= syscall.CS8 | syscall.CREAD | syscall.CLOCAL | speed
 	t.Ispeed, t.Ospeed = speed, speed
-	t.Cc[syscall.VMIN], t.Cc[syscall.VTIME] = 1, 0
+	t.Cc[syscall.VMIN], t.Cc[syscall.VTIME] = 0, 1 // while it settles: a read waits 0.1 s at most
 	if err := termios(f, syscall.TCSETS, &t); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %w", path, err)
@@ -59,6 +59,15 @@ func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 	if err := setLines(f, l); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("control lines of %s: %w", path, err)
+	}
+	if err := settle(readNow(f), settleQuiet, settleMax); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	t.Cc[syscall.VMIN], t.Cc[syscall.VTIME] = 1, 0
+	if err := termios(f, syscall.TCSETS, &t); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("configure %s: %w", path, err)
 	}
 	return f, nil
 }
