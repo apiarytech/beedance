@@ -12,7 +12,9 @@ package harden
 
 import (
 	"errors"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -512,5 +514,36 @@ func TestHaltOnTrial(t *testing.T) {
 	})
 	if !errors.Is(err, errStop) || p.Rollbacks != 0 || p.Active() == -1 {
 		t.Fatalf("Run %v, rollbacks %d, active %d", err, p.Rollbacks, p.Active())
+	}
+}
+
+// A program whose scans take longer than the interval gives way after each:
+// with one thread, as under TinyGo's scheduler, another goroutine (a
+// firmware's serial loop) still runs.
+func TestOverrunGivesWay(t *testing.T) {
+	p := newPLC(t, &MemImageStore{})
+	p.Interval = 0 // every scan is late
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var turns atomic.Int64
+	var done atomic.Bool
+	defer done.Store(true)
+	const scans = 50
+	first := int64(-1)
+	err := p.Run(scans, func(*vm.VM) {
+		if first < 0 {
+			go func() {
+				for !done.Load() {
+					turns.Add(1)
+					runtime.Gosched()
+				}
+			}()
+			first = 0
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := turns.Load(); n < scans/2 {
+		t.Errorf("another goroutine had %d turns in %d late scans", n, scans)
 	}
 }

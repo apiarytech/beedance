@@ -12,6 +12,7 @@ package harden
 
 import (
 	"errors"
+	"runtime"
 	"time"
 
 	"github.com/apiarytech/beedance/object"
@@ -303,13 +304,18 @@ func (p *PLC) runFrom(n, inRow *int, scans int, onScan func(machine *vm.VM)) err
 	return nil
 }
 
-// wait sleeps until the next scan is due, Interval after next.
+// wait sleeps until the next scan is due, Interval after next. A scan that
+// took longer still gives way once: under TinyGo's cooperative scheduler the
+// firmware's other goroutines run only then, and without it a program slower
+// than its interval kept a controller's serial loop from ever answering, so
+// that no other program could be sent to it.
 func (p *PLC) wait(next time.Time) time.Time {
 	next = next.Add(p.Interval)
 	if d := time.Until(next); d > 0 {
 		time.Sleep(d)
 		return next
 	}
+	runtime.Gosched()
 	return time.Now() // overrun: start the next scan now
 }
 

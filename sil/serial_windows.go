@@ -105,6 +105,10 @@ func openSerial(path string, baud int, l lines) (io.ReadWriteCloser, error) {
 		f.Close()
 		return nil, fmt.Errorf("configure %s: %v", path, err)
 	}
+	if err := settle(f.Read, settleQuiet, settleMax); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
 	return serialPort{f}, nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -64,5 +65,31 @@ func TestSerialRig(t *testing.T) {
 	}
 	if _, err := OpenRig(context.Background(), "serial:/dev/null"); err == nil {
 		t.Error("/dev/null accepted as a serial port")
+	}
+}
+
+// What the board said before the port was opened is no reply: the first
+// request gets its own.
+func TestSerialRigDropsWhatThePortHolds(t *testing.T) {
+	master, slave := openPTY(t)
+	defer master.Close()
+	// The slave open and raw, as a port is from one reader to the next.
+	held, err := openSerial(slave, 115200, lines{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if _, err := master.WriteString("ESP-ROM:esp32s3-20210327\r\nBuild:Mar 27 2021\r\n{\"status\":{\"slot\":1,"); err != nil {
+		t.Fatal(err)
+	}
+	go ServeRig(context.Background(), master, &tank{})
+	rig, err := OpenRig(context.Background(), "serial:"+slave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rig.Close()
+	line, err := rig.Request(context.Background(), []byte(`{"op":"nonsense"}`))
+	if err != nil || !strings.Contains(string(line), "unknown op") {
+		t.Errorf("the first reply is %q, %v", line, err)
 	}
 }
